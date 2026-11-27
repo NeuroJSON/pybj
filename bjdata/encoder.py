@@ -336,10 +336,7 @@ def __encode_soa_schema_field(fp_write, field_name, field_info, le):
     elif ftype == "null":
         fp_write(TYPE_NULL)
     elif ftype == "array":
-        fp_write(ARRAY_START)
-        for _ in range(field_info["count"]):
-            fp_write(field_info["marker"])
-        fp_write(ARRAY_END)
+        fp_write(__soa_array_schema(field_info["marker"], field_info["shape"]))
     elif ftype == "nested":
         fp_write(OBJECT_START)
         for f in field_info["schema"]:
@@ -377,7 +374,10 @@ def __write_soa_field_value(fp_write, field, index, le):
     elif ftype == "null":
         pass
     elif ftype == "array":
-        fp_write(values[index].tobytes())
+        if field.get("bool"):
+            fp_write(b"".join(TYPE_BOOL_TRUE if v else TYPE_BOOL_FALSE for v in values[index].ravel()))
+        else:
+            fp_write(values[index].tobytes())
     elif ftype == "nested":
         for f in field["schema"]:
             __write_soa_field_value(fp_write, f, index, le)
@@ -442,10 +442,16 @@ def __build_field_schema(field_dtype, values, count, soa_threshold=None):
     if field_dtype.subdtype:
         base, shape = field_dtype.subdtype
         dstr = base.str[1:] if base.str[0] in "<>|" else base.str
+        is_bool = dstr in ("?", "b1")
+        count_el = 1
+        for d in shape:
+            count_el *= d
         return {
             "type": "array",
-            "marker": __get_numpy_dtype_marker(dstr),
-            "count": shape[0],
+            "marker": TYPE_BOOL_TRUE if is_bool else __get_numpy_dtype_marker(dstr),
+            "bool": is_bool,
+            "count": count_el,
+            "shape": tuple(shape),
             "values": values,
         }
 
@@ -487,6 +493,28 @@ def __collect_offset_fields(schema):
         if f.get("type") == "nested":
             result.extend(__collect_offset_fields(f["schema"]))
     return result
+
+
+def __soa_array_schema(marker, shape):
+    """An array field's schema: [TTT], nested per dimension ([[TTT][TTT]] for 2x3)"""
+    if len(shape) <= 1:
+        return ARRAY_START + marker * (shape[0] if shape else 1) + ARRAY_END
+    return ARRAY_START + __soa_array_schema(marker, shape[1:]) * shape[0] + ARRAY_END
+
+
+def __soa_leaves(schema):
+    """The leaf placeholders of a SoA schema in the order they appear: (field, element) pairs,
+    nested objects descended into and each element of an array field a leaf of its own
+    (element None for any other field)"""
+    for f in schema:
+        if f["type"] == "nested":
+            for g in __soa_leaves(f["schema"]):
+                yield g
+        elif f["type"] == "array":
+            for k in range(f["count"]):
+                yield f, k
+        else:
+            yield f, None
 
 
 def __encode_soa(fp_write, item, soa_format, le, soa_threshold=None):
@@ -531,9 +559,18 @@ def __encode_soa(fp_write, item, soa_format, le, soa_threshold=None):
             for f in schema:
                 __write_soa_field_value(fp_write, f, i, le)
     else:
-        for f in schema:
-            for i in range(count):
-                __write_soa_field_value(fp_write, f, i, le)
+        # column-major: every leaf placeholder (a field of a nested object, an element of an
+        # array field) takes count values in turn, in schema order
+        for f, k in __soa_leaves(schema):
+            if k is None:
+                for i in range(count):
+                    __write_soa_field_value(fp_write, f, i, le)
+            else:
+                col = np.asarray(f["values"]).reshape(count, -1)[:, k]
+                if f.get("bool"):
+                    fp_write(b"".join(TYPE_BOOL_TRUE if v else TYPE_BOOL_FALSE for v in col))
+                else:
+                    fp_write(np.ascontiguousarray(col).tobytes())
 
     for f in __collect_offset_fields(schema):
         encoded = [v.encode("utf-8") for v in f["values"]]
@@ -567,7 +604,10 @@ def __write_soa_field_value(fp_write, field, index, le):
     elif ftype == "null":
         pass
     elif ftype == "array":
-        fp_write(values[index].tobytes())
+        if field.get("bool"):
+            fp_write(b"".join(TYPE_BOOL_TRUE if v else TYPE_BOOL_FALSE for v in values[index].ravel()))
+        else:
+            fp_write(values[index].tobytes())
     elif ftype == "nested":
         for f in field["schema"]:
             __write_soa_field_value(fp_write, f, index, le)

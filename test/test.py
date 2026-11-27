@@ -2995,6 +2995,48 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
                 self.bjdloadb(raw)
         self.assertEqual(self.bjdloadb(b"[$Z#U\x05"), [None] * 5)
 
+    def test_spec_nested_soa_columns_in_schema_order(self):
+        # column-major SoA: every leaf placeholder of the schema takes count values in turn, in
+        # schema order (a nested object's fields and an array field's elements each a column)
+        a = np.array(
+            [(1, (1.5, 2.5, True), (11, 12)), (2, (3.5, 4.5, False), (21, 22))],
+            dtype=[("id", "<u4"), ("pos", [("x", "<f8"), ("y", "<f8"), ("ok", "?")]), ("v", "<i2", (2,))],
+        )
+        b = self.bjddumpb(a, soa_format="col")
+        payload = b[b.index(b"#U\x02") + 3:]
+        want = (pack("<2I", 1, 2) + pack("<2d", 1.5, 3.5) + pack("<2d", 2.5, 4.5) + b"TF"
+                + pack("<4h", 11, 21, 12, 22))
+        self.assertEqual(payload, want)
+        back = self.bjdloadb(b)
+        self.assertEqual(back["pos"]["ok"].tolist(), [True, False])
+        self.assertTrue(np.array_equal(back, a))
+        # row-major: records, a nested boolean as T/F
+        b = self.bjddumpb(a, soa_format="row")
+        payload = b[b.index(b"#U\x02") + 3:]
+        self.assertEqual(payload[:4 + 16 + 1], pack("<I", 1) + pack("<2d", 1.5, 2.5) + b"T")
+        self.assertTrue(np.array_equal(self.bjdloadb(b), a))
+
+    def test_spec_soa_array_field_elements_are_columns(self):
+        # a 2x3 array field and a boolean vector: each element its own column in {$
+        a = np.zeros(2, dtype=[("id", "u1"), ("m", "u1", (2, 3)), ("t", "?", (2,))])
+        a["id"] = [1, 2]
+        a["m"] = [[[11, 12, 13], [14, 15, 16]], [[21, 22, 23], [24, 25, 26]]]
+        a["t"] = [[True, False], [False, True]]
+        schema = b"{U\x02idUU\x01m[[UUU][UUU]]U\x01t[TT]}#U\x02"
+        col = self.bjddumpb(a, soa_format="col")
+        self.assertEqual(col, b"{$" + schema + bytes([1, 2, 11, 21, 12, 22, 13, 23, 14, 24, 15, 25, 16, 26]) + b"TFFT")
+        row = self.bjddumpb(a, soa_format="row")
+        self.assertEqual(row, b"[$" + schema + bytes([1, 11, 12, 13, 14, 15, 16]) + b"TF"
+                         + bytes([2, 21, 22, 23, 24, 25, 26]) + b"FT")
+        for raw in (col, row):
+            back = self.bjdloadb(raw)
+            self.assertEqual(back.dtype, a.dtype)
+            self.assertTrue(np.array_equal(back, a))
+        # ragged or mixed-type array fields have no numpy dtype
+        for f in (b"[[UU][UUU]]", b"[UD]"):
+            with self.assertRaises(DecoderException):
+                self.bjdloadb(b"{${U\x01m" + f + b"}#U\x01" + b"\x00" * 16)
+
 @skipUnless(EXTENSION_ENABLED, "Extension not enabled")
 class TestEncodeDecodePlainExt(TestEncodeDecodePlain):
     @staticmethod

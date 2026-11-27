@@ -987,6 +987,80 @@ bail:
     return -1;
 }
 
+/* An array field of the schema, its '[' and first marker (first) read: one element type in a
+ * rectangular shape, nested to any depth ([TTT], [[TTT][TTT]], ...); its ']' is consumed.
+ * Ragged or mixed-type array fields have no numpy sub-array dtype and are refused. */
+static int _soa_same_elem(char a, char b) {
+    int ba = (a == TYPE_BOOL_TRUE || a == TYPE_BOOL_FALSE), bb = (b == TYPE_BOOL_TRUE || b == TYPE_BOOL_FALSE);
+    return ba ? bb : a == b;
+}
+
+static int _decode_soa_subarray(_bjdata_decoder_buffer_t* buffer, char first, char* elem_type, Py_ssize_t* shape, int* nd) {
+    char next = first;
+    Py_ssize_t n = 0;
+    int bytelen;
+
+    if (first == ARRAY_START) {
+        Py_ssize_t sub[SOA_MAX_SUBDIMS], inner[SOA_MAX_SUBDIMS];
+        int subnd = 0, innernd = 0;
+        char et = 0, inner_et = 0;
+
+        while (next != ARRAY_END) {
+            if (next != ARRAY_START) {
+                RAISE_DECODER_EXCEPTION("Ragged or mixed-type array fields in an SOA schema are not supported");
+            }
+
+            READ_CHAR_OR_BAIL(next, "sub-array element");
+
+            if (_decode_soa_subarray(buffer, next, &et, sub, &subnd) < 0) {
+                goto bail;
+            }
+
+            if (n == 0) {
+                memcpy(inner, sub, sizeof(Py_ssize_t) * subnd);
+                innernd = subnd;
+                inner_et = et;
+            } else if (subnd != innernd || memcmp(inner, sub, sizeof(Py_ssize_t) * subnd) != 0 || !_soa_same_elem(inner_et, et)) {
+                RAISE_DECODER_EXCEPTION("Ragged or mixed-type array fields in an SOA schema are not supported");
+            }
+
+            n++;
+            READ_CHAR_OR_BAIL(next, "sub-array next");
+        }
+
+        if (innernd + 1 > SOA_MAX_SUBDIMS) {
+            RAISE_DECODER_EXCEPTION("Too many nested array levels in an SOA schema");
+        }
+
+        shape[0] = n;
+        memcpy(shape + 1, inner, sizeof(Py_ssize_t) * innernd);
+        *nd = innernd + 1;
+        *elem_type = inner_et;
+        return 0;
+    }
+
+    if (_get_type_info(first, &bytelen) < 0) {
+        RAISE_DECODER_EXCEPTION("Unsupported sub-array element type");
+    }
+
+    while (next != ARRAY_END) {
+        if (next == ARRAY_START || !_soa_same_elem(first, next)) {
+            RAISE_DECODER_EXCEPTION("Ragged or mixed-type array fields in an SOA schema are not supported");
+        }
+
+        n++;
+        READ_CHAR_OR_BAIL(next, "sub-array next");
+    }
+
+    shape[0] = n;
+    *nd = 1;
+    *elem_type = first;
+    return 0;
+
+bail:
+    return -1;
+}
+
 /* Parse field type (handles scalar, sub-array, nested struct) */
 static int _decode_soa_field_type(_bjdata_decoder_buffer_t* buffer, _soa_field_t* f) {
     char marker = f->type_marker;
@@ -1070,35 +1144,22 @@ static int _decode_soa_field_type(_bjdata_decoder_buffer_t* buffer, _soa_field_t
             }
 
         } else {
-            /* Unoptimized sub-array: [TTT...] */
-            char elem_type = next;
-            Py_ssize_t elem_count = 1;
+            /* Unoptimized sub-array: [TTT...], or nested ones of one shape: [[TTT][TTT]] */
+            char elem_type = 0;
 
-            if (_get_type_info(elem_type, &bytelen) < 0) {
-                RAISE_DECODER_EXCEPTION("Unsupported sub-array element type");
+            if (_decode_soa_subarray(buffer, next, &elem_type, f->shape, &f->shape_nd) < 0) {
+                goto bail;
             }
 
             f->dtype_num = _get_type_info(elem_type, &bytelen);
-            f->itemsize = bytelen;
+            f->type_marker = elem_type;
+            f->num_elem = 1;
 
-            READ_CHAR_OR_BAIL(next, "sub-array next");
-
-            while (next != ARRAY_END) {
-                int same_type = (next == elem_type) ||
-                                ((elem_type == TYPE_BOOL_TRUE || elem_type == TYPE_BOOL_FALSE) &&
-                                 (next == TYPE_BOOL_TRUE || next == TYPE_BOOL_FALSE));
-
-                if (!same_type) {
-                    RAISE_DECODER_EXCEPTION("Mixed types in sub-array");
-                }
-
-                elem_count++;
-                READ_CHAR_OR_BAIL(next, "sub-array next");
+            for (int d = 0; d < f->shape_nd; d++) {
+                f->num_elem *= f->shape[d];
             }
 
-            f->type_marker = elem_type;
-            f->num_elem = elem_count;
-            f->itemsize = bytelen * elem_count;
+            f->itemsize = bytelen * f->num_elem;
         }
 
     } else if (_get_type_info(marker, &bytelen) >= 0) {
@@ -1191,11 +1252,23 @@ static PyObject* _build_field_dtype(_soa_field_t* f) {
             return NULL;
         }
 
-        PyObject* shape = PyTuple_Pack(1, PyLong_FromSsize_t(f->num_elem));
+        PyObject* shape = PyTuple_New(f->shape_nd > 0 ? f->shape_nd : 1);
 
         if (!shape) {
             Py_DECREF(base_descr);
             return NULL;
+        }
+
+        for (int d = 0; d < (f->shape_nd > 0 ? f->shape_nd : 1); d++) {
+            PyObject* v = PyLong_FromSsize_t(f->shape_nd > 0 ? f->shape[d] : f->num_elem);
+
+            if (!v) {
+                Py_DECREF(shape);
+                Py_DECREF(base_descr);
+                return NULL;
+            }
+
+            PyTuple_SET_ITEM(shape, d, v);
         }
 
         PyObject* result = PyTuple_Pack(2, (PyObject*)base_descr, shape);
@@ -1276,6 +1349,181 @@ bail:
 }
 
 /* Decode SOA payload into numpy structured array */
+/* Column-major SoA: every leaf placeholder of the schema (a field of a nested object, an element
+ * of an array field) takes count values in turn, in schema order. view: the field's values for
+ * every record (a numpy view of the result, rnd record dimensions first); each leaf column is
+ * read into its own view of it */
+static int _soa_read_leaf_columns(_bjdata_decoder_buffer_t* buffer, PyObject* view, npy_intp count, int rnd) {
+    PyArray_Descr* d = PyArray_DESCR((PyArrayObject*)view);
+    PyObject* names = PyObject_GetAttrString((PyObject*)d, "names");
+    PyArrayObject* col = NULL;
+    Py_ssize_t k;
+
+    if (names == NULL) {
+        return -1;
+    }
+
+    if (names != Py_None) {
+        for (k = 0; k < PyTuple_GET_SIZE(names); k++) {
+            PyObject* sub = PyObject_GetItem(view, PyTuple_GET_ITEM(names, k));
+
+            if (sub == NULL || _soa_read_leaf_columns(buffer, sub, count, rnd) < 0) {
+                Py_XDECREF(sub);
+                Py_DECREF(names);
+                return -1;
+            }
+
+            Py_DECREF(sub);
+        }
+
+        Py_DECREF(names);
+        return 0;
+    }
+
+    Py_DECREF(names);
+
+    /* a leaf: count values, read into a contiguous array, then copied into the view; for an
+     * array field, element by element: the column holds its shape first, then the records */
+    {
+        const int vnd = PyArray_NDIM((PyArrayObject*)view);
+        const npy_intp* vd = PyArray_DIMS((PyArrayObject*)view);
+        npy_intp cd[NPY_MAXDIMS];
+        int k2;
+
+        for (k2 = rnd; k2 < vnd; k2++) {
+            cd[k2 - rnd] = vd[k2];
+        }
+
+        for (k2 = 0; k2 < rnd; k2++) {
+            cd[vnd - rnd + k2] = vd[k2];
+        }
+
+        Py_INCREF(d);
+        col = (PyArrayObject*)PyArray_NewFromDescr(&PyArray_Type, d, vnd, cd, NULL, NULL, 0, NULL);
+    }
+
+    if (col == NULL) {
+        return -1;
+    }
+
+    {
+        npy_intp nbytes = PyArray_NBYTES(col);
+        char* data = (char*)PyArray_DATA(col);
+
+        if (!_count_fits(buffer, nbytes, 1)) {
+            PyErr_SetString(PyExc_ValueError, "SOA column exceeds the remaining input");
+            Py_DECREF(col);
+            return -1;
+        }
+
+        if (nbytes > 0) {
+            Py_ssize_t got = nbytes;
+            const char* r = READ_VIA_FUNC(buffer, &got, data);
+
+            if (r == NULL || got < nbytes) {
+                if (!PyErr_Occurred()) {
+                    RAISE_DECODER_EXCEPTION("Insufficient input (SOA column)");
+                }
+
+                Py_DECREF(col);
+                return -1;
+            }
+        }
+
+        if (PyArray_TYPE(col) == NPY_BOOL) {   /* T/F markers in the payload */
+            npy_intp b;
+
+            for (b = 0; b < nbytes; b++) {
+                data[b] = (data[b] == TYPE_BOOL_TRUE);
+            }
+        }
+    }
+
+    if (PyArray_NDIM(col) > rnd) {
+        /* back to the view's order: records first, then the field's shape */
+        npy_intp perm[NPY_MAXDIMS];
+        PyArray_Dims pd;
+        PyArrayObject* t;
+        const int vnd = PyArray_NDIM(col);
+        int k2;
+
+        for (k2 = 0; k2 < rnd; k2++) {
+            perm[k2] = vnd - rnd + k2;
+        }
+
+        for (k2 = rnd; k2 < vnd; k2++) {
+            perm[k2] = k2 - rnd;
+        }
+
+        pd.ptr = perm;
+        pd.len = vnd;
+        t = (PyArrayObject*)PyArray_Transpose(col, &pd);
+        Py_DECREF(col);
+
+        if (t == NULL) {
+            return -1;
+        }
+
+        col = t;
+    }
+
+    if (PyArray_CopyInto((PyArrayObject*)view, col) < 0) {
+        Py_DECREF(col);
+        return -1;
+    }
+
+    Py_DECREF(col);
+    return 0;
+
+bail:
+    Py_XDECREF(col);
+    return -1;
+}
+
+/* Row-major SoA: a nested object read as raw bytes holds T/F markers in its boolean leaves;
+ * those become 0/1 */
+static int _soa_fix_nested_bools(PyObject* view) {
+    PyArray_Descr* d = PyArray_DESCR((PyArrayObject*)view);
+    PyObject* names = PyObject_GetAttrString((PyObject*)d, "names");
+    Py_ssize_t k;
+
+    if (names == NULL) {
+        return -1;
+    }
+
+    if (names != Py_None) {
+        for (k = 0; k < PyTuple_GET_SIZE(names); k++) {
+            PyObject* sub = PyObject_GetItem(view, PyTuple_GET_ITEM(names, k));
+
+            if (sub == NULL || _soa_fix_nested_bools(sub) < 0) {
+                Py_XDECREF(sub);
+                Py_DECREF(names);
+                return -1;
+            }
+
+            Py_DECREF(sub);
+        }
+
+        Py_DECREF(names);
+        return 0;
+    }
+
+    Py_DECREF(names);
+
+    if (PyArray_TYPE((PyArrayObject*)view) == NPY_BOOL) {
+        PyObject* raw = PyObject_CallMethod(view, "view", "s", "u1");
+        PyObject* t = raw ? PyLong_FromLong(TYPE_BOOL_TRUE) : NULL;
+        PyObject* isT = t ? PyObject_RichCompare(raw, t, Py_EQ) : NULL;
+        int ret = isT ? PyArray_CopyInto((PyArrayObject*)view, (PyArrayObject*)isT) : -1;
+        Py_XDECREF(raw);
+        Py_XDECREF(t);
+        Py_XDECREF(isT);
+        return ret;
+    }
+
+    return 0;
+}
+
 static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_schema_t* schema, int is_row_major) {
     PyObject* result = NULL;
     PyObject* dtype_list = NULL;
@@ -1416,8 +1664,10 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
         _soa_field_t* f = &schema->fields[fi]; \
         char* ptr = (char*)PyArray_DATA(array) + (ri)*itemsize + field_offsets[fi]; \
         if (f->type_marker == TYPE_BOOL_TRUE || f->type_marker == TYPE_BOOL_FALSE) { \
-            char b; READ_CHAR_OR_BAIL(b, "SOA bool"); \
-            *((npy_bool*)ptr) = (b == TYPE_BOOL_TRUE); \
+            for (Py_ssize_t e = 0; e < f->num_elem; e++) { \
+                char b; READ_CHAR_OR_BAIL(b, "SOA bool"); \
+                ((npy_bool*)ptr)[e] = (b == TYPE_BOOL_TRUE); \
+            } \
         } else { \
             READ_INTO_OR_BAIL(f->itemsize, ptr, "SOA field"); \
         } \
@@ -1431,6 +1681,22 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
             }
         } else {
             for (i = 0; i < schema->num_fields; i++) {
+                if ((schema->fields[i].dtype_num == -2 && schema->fields[i].nested_fields) ||
+                        (schema->fields[i].num_elem > 1 && schema->fields[i].str_encoding < 0)) {
+                    // a nested object or an array field: one column per leaf, in schema order
+                    PyObject* fname = PyUnicode_FromStringAndSize(schema->fields[i].name, schema->fields[i].name_len);
+                    PyObject* view = fname ? PyObject_GetItem((PyObject*)array, fname) : NULL;
+                    int ok = view ? _soa_read_leaf_columns(buffer, view, count, (int)ndims) : -1;
+                    Py_XDECREF(fname);
+                    Py_XDECREF(view);
+
+                    if (ok < 0) {
+                        goto bail;
+                    }
+
+                    continue;
+                }
+
                 for (j = 0; j < count; j++) {
                     READ_NUMERIC_FIELD(i, j);
                 }
@@ -1482,6 +1748,22 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
             }
         } else {
             for (i = 0; i < schema->num_fields; i++) {
+                if ((schema->fields[i].dtype_num == -2 && schema->fields[i].nested_fields) ||
+                        (schema->fields[i].num_elem > 1 && schema->fields[i].str_encoding < 0)) {
+                    // a nested object or an array field: one column per leaf, in schema order
+                    PyObject* fname = PyUnicode_FromStringAndSize(schema->fields[i].name, schema->fields[i].name_len);
+                    PyObject* view = fname ? PyObject_GetItem((PyObject*)array, fname) : NULL;
+                    int ok = view ? _soa_read_leaf_columns(buffer, view, count, (int)ndims) : -1;
+                    Py_XDECREF(fname);
+                    Py_XDECREF(view);
+
+                    if (ok < 0) {
+                        goto bail;
+                    }
+
+                    continue;
+                }
+
                 for (j = 0; j < count; j++) {
                     READ_SOA_FIELD(i, j);
                 }
@@ -1524,6 +1806,23 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
                                   string_buffers[i] ? string_buffers[i] + start : "", end - start);
                 BAIL_ON_NULL(s);
                 *(PyObject**)ptr = s;
+            }
+        }
+    }
+
+    if (is_row_major) {
+        // nested objects were read as raw bytes: their boolean leaves hold T/F markers
+        for (i = 0; i < schema->num_fields; i++) {
+            if (schema->fields[i].dtype_num == -2 && schema->fields[i].nested_fields) {
+                PyObject* fname = PyUnicode_FromStringAndSize(schema->fields[i].name, schema->fields[i].name_len);
+                PyObject* view = fname ? PyObject_GetItem((PyObject*)array, fname) : NULL;
+                int ok = view ? _soa_fix_nested_bools(view) : -1;
+                Py_XDECREF(fname);
+                Py_XDECREF(view);
+
+                if (ok < 0) {
+                    goto bail;
+                }
             }
         }
     }

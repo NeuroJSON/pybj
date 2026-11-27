@@ -497,29 +497,56 @@ def __decode_array_or_string_schema(fp_read, field_name, le):
             }
         else:
             raise DecoderException("Unsupported array schema type")
-    elif next_marker in __TYPES_FIXLEN or next_marker in (
-        TYPE_BOOL_TRUE,
-        TYPE_BOOL_FALSE,
-    ):
-        elem_marker = next_marker
-        elem_count = 1
-        m = fp_read(1)
-        while m != ARRAY_END:
-            if m != elem_marker:
-                raise DecoderException("Mixed types in fixed array not supported")
-            elem_count += 1
-            m = fp_read(1)
+    elif next_marker in __TYPES_FIXLEN or next_marker in (TYPE_BOOL_TRUE, TYPE_BOOL_FALSE, ARRAY_START):
+        elem_marker, shape = __decode_soa_subarray(fp_read, next_marker)
         is_bool = elem_marker in (TYPE_BOOL_TRUE, TYPE_BOOL_FALSE)
+        elem_count = prodlist(shape)
         return {
             "name": field_name,
             "type": "array",
             "marker": elem_marker,
             "count": elem_count,
+            "shape": tuple(shape),
             "elem_type": "bool" if is_bool else "numeric",
+            "elem_bytes": 1 if is_bool else __DTYPELEN_MAP[elem_marker],
             "bytes": elem_count * (1 if is_bool else __DTYPELEN_MAP[elem_marker]),
         }
     else:
         raise DecoderException("Unsupported array schema type")
+
+
+def __soa_same_elem(a, b):
+    bools = (TYPE_BOOL_TRUE, TYPE_BOOL_FALSE)
+    return (b in bools) if a in bools else a == b
+
+
+def __decode_soa_subarray(fp_read, first):
+    """An array field of a schema, its [ and first marker read: one element type in a
+    rectangular shape, nested to any depth ([TTT], [[TTT][TTT]], ...); returns (marker, shape).
+    Ragged or mixed-type array fields have no numpy sub-array dtype and are refused."""
+    ragged = "Ragged or mixed-type array fields in an SOA schema are not supported"
+    if first == ARRAY_START:
+        marker, inner, n, m = None, None, 0, first
+        while m != ARRAY_END:
+            if m != ARRAY_START:
+                raise DecoderException(ragged)
+            et, sh = __decode_soa_subarray(fp_read, fp_read(1))
+            if n == 0:
+                marker, inner = et, sh
+            elif sh != inner or not __soa_same_elem(marker, et):
+                raise DecoderException(ragged)
+            n += 1
+            m = fp_read(1)
+        return marker, [n] + inner
+    if first not in __TYPES_FIXLEN and first not in (TYPE_BOOL_TRUE, TYPE_BOOL_FALSE):
+        raise DecoderException("Unsupported sub-array element type")
+    n, m = 0, first
+    while m != ARRAY_END:
+        if m == ARRAY_START or not __soa_same_elem(first, m):
+            raise DecoderException(ragged)
+        n += 1
+        m = fp_read(1)
+    return first, [n]
 
 
 def __decode_soa_field_value(field, raw, record_index, le):
@@ -533,11 +560,12 @@ def __decode_soa_field_value(field, raw, record_index, le):
     elif ftype == "null":
         return None
     elif ftype == "array":
+        shape = field.get("shape", (field["count"],))
         if field["elem_type"] == "bool":
             return ndarray(
                 [raw[i : i + 1] == TYPE_BOOL_TRUE for i in range(field["count"])]
-            )
-        return buffer2numpy(raw, dtype=npdtype(__NUMPY_DTYPE_MAP[field["marker"]]))
+            ).reshape(shape)
+        return buffer2numpy(raw, dtype=npdtype(__NUMPY_DTYPE_MAP[field["marker"]])).reshape(shape)
     elif ftype == "nested":
         result = {}
         offset = 0
@@ -580,7 +608,7 @@ def __schema_to_dtype(schema):
             dtype_list.append((fname, "O"))
         elif ftype == "array":
             dt = "?" if f["elem_type"] == "bool" else __NUMPY_DTYPE_MAP[f["marker"]]
-            dtype_list.append((fname, dt, (f["count"],)))
+            dtype_list.append((fname, dt, f.get("shape", (f["count"],))))
         elif ftype == "nested":
             dtype_list.append((fname, __schema_to_dtype(f["schema"])))
         elif ftype == "string" and f["encoding"] == "fixed":
@@ -607,6 +635,20 @@ def __decode_soa(fp_read, schema, is_row_major, intern_object_keys, le):
     payload = fp_read(record_bytes * count)
     __read_offset_tables(fp_read, schema, count, le)
 
+    if not is_row_major and any(f["type"] in ("nested", "array") for f in schema):
+        # column-major: every leaf placeholder (a field of a nested object, an element of an
+        # array field) takes count values in turn, in schema order; as records (each one its
+        # leaves in that same order)
+        leaves = list(__soa_leaf_sizes(schema))
+        cols, at = [], 0
+        for nbytes in leaves:
+            cols.append(memoryview(payload)[at : at + nbytes * count])
+            at += nbytes * count
+        payload = b"".join(
+            b"".join(bytes(c[i * n : (i + 1) * n]) for c, n in zip(cols, leaves)) for i in range(count)
+        )
+        is_row_major = True
+
     # Convert variable strings through dict intermediate, then to numpy
     if __has_variable_strings(schema):
         records = __decode_soa_to_dicts(
@@ -619,6 +661,20 @@ def __decode_soa(fp_read, schema, is_row_major, intern_object_keys, le):
     if len(dims) > 1:
         result = result.reshape(dims)
     return result
+
+
+def __soa_leaf_sizes(schema):
+    """The byte sizes of the leaf placeholders of a SoA schema in the order they appear (nested
+    objects descended into, each element of an array field a leaf of its own)"""
+    for f in schema:
+        if f["type"] == "nested":
+            for g in __soa_leaf_sizes(f["schema"]):
+                yield g
+        elif f["type"] == "array":
+            for _ in range(f["count"]):
+                yield f["elem_bytes"]
+        else:
+            yield f["bytes"]
 
 
 def __read_offset_tables(fp_read, schema, count, le):
@@ -748,7 +804,7 @@ def __schema_to_dtype_with_strings(schema, records):
             dtype_list.append((fname, "O"))
         elif ftype == "array":
             dt = "?" if f["elem_type"] == "bool" else __NUMPY_DTYPE_MAP[f["marker"]]
-            dtype_list.append((fname, dt, (f["count"],)))
+            dtype_list.append((fname, dt, f.get("shape", (f["count"],))))
         elif ftype == "nested":
             nested_records = [r.get(fname, {}) for r in records]
             nested_dt = __schema_to_dtype_with_strings(f["schema"], nested_records)

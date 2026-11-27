@@ -491,27 +491,64 @@ static int _write_field_schema_recursive(PyArray_Descr* fd, _bjdata_encoder_buff
             int base_type = DESCR_TYPE_NUM(base_dtype);
             Py_DECREF(subdtype);
 
-            /* Write sub-array schema: [TTT...] */
-            WRITE_CHAR_OR_BAIL(ARRAY_START);
+            /* Write sub-array schema: [TTT...], nested per dimension ([[TTT][TTT]] for 2x3) */
+            char marker;
 
             if (base_type == NPY_BOOL) {
-                for (i = 0; i < num_elem; i++) {
-                    WRITE_CHAR_OR_BAIL(TYPE_BOOL_TRUE);
-                }
+                marker = TYPE_BOOL_TRUE;
             } else if (_is_string_type(base_type)) {
-                for (i = 0; i < num_elem; i++) {
-                    WRITE_CHAR_OR_BAIL(TYPE_CHAR);
-                }
+                marker = TYPE_CHAR;
             } else {
-                int marker = _get_soa_type_marker(base_type);
+                int m = _get_soa_type_marker(base_type);
 
-                if (marker < 0) {
+                if (m < 0) {
                     PyErr_Format(PyExc_ValueError, "Unsupported sub-array element type: %d", base_type);
                     goto bail;
                 }
 
+                marker = (char)m;
+            }
+
+            {
+                Py_ssize_t nd = PyTuple_Check(shape) ? PyTuple_GET_SIZE(shape) : 1;
+                Py_ssize_t dims[NPY_MAXDIMS], idx[NPY_MAXDIMS], d;
+
+                for (d = 0; d < nd; d++) {
+                    dims[d] = PyTuple_Check(shape) ? PyLong_AsSsize_t(PyTuple_GET_ITEM(shape, d)) : num_elem;
+                    idx[d] = 0;
+                }
+
+                for (d = 0; d < nd; d++) {
+                    WRITE_CHAR_OR_BAIL(ARRAY_START);
+                }
+
                 for (i = 0; i < num_elem; i++) {
-                    WRITE_CHAR_OR_BAIL((char)marker);
+                    WRITE_CHAR_OR_BAIL(marker);
+
+                    /* next index; close and reopen the levels that roll over */
+                    for (d = nd - 1; d > 0; d--) {
+                        if (++idx[d] < dims[d]) {
+                            break;
+                        }
+
+                        idx[d] = 0;
+                    }
+
+                    if (i + 1 < num_elem) {
+                        Py_ssize_t k;
+
+                        for (k = d + 1; k < nd; k++) {
+                            WRITE_CHAR_OR_BAIL(ARRAY_END);
+                        }
+
+                        for (k = d + 1; k < nd; k++) {
+                            WRITE_CHAR_OR_BAIL(ARRAY_START);
+                        }
+                    }
+                }
+
+                for (d = 0; d < nd - 1; d++) {
+                    WRITE_CHAR_OR_BAIL(ARRAY_END);
                 }
             }
 
@@ -868,6 +905,140 @@ static PyObject* _get_field_value(PyObject* rec, PyObject* field_name, Py_ssize_
 }
 
 /* Encode numpy structured array as SOA format */
+/* The leaf fields of a SoA field's values (view: those of every record, or of one), in the order
+ * the fields appear in the schema (nested objects descended into): column-major, one column per
+ * leaf (B layout); for one record, that record's leaves. Booleans as T/F markers */
+static int _soa_write_leaf_columns(PyObject* view, _bjdata_encoder_buffer_t* buffer) {
+    PyArray_Descr* d = PyArray_DESCR((PyArrayObject*)view);
+    PyObject* names = PyObject_GetAttrString((PyObject*)d, "names");
+    PyArrayObject* col = NULL;
+    Py_ssize_t k;
+
+    if (names == NULL) {
+        return -1;
+    }
+
+    if (names != Py_None) {
+        for (k = 0; k < PyTuple_GET_SIZE(names); k++) {
+            PyObject* sub = PyObject_GetItem(view, PyTuple_GET_ITEM(names, k));
+
+            if (sub == NULL || _soa_write_leaf_columns(sub, buffer) < 0) {
+                Py_XDECREF(sub);
+                Py_DECREF(names);
+                return -1;
+            }
+
+            Py_DECREF(sub);
+        }
+
+        Py_DECREF(names);
+        return 0;
+    }
+
+    Py_DECREF(names);
+
+    if (PyArray_NDIM((PyArrayObject*)view) > 1) {
+        /* an array field: each element is a column of its own (the records last) */
+        npy_intp perm[NPY_MAXDIMS];
+        PyArray_Dims pd;
+        int nd = PyArray_NDIM((PyArrayObject*)view), q;
+        PyObject* t;
+
+        for (q = 0; q < nd - 1; q++) {
+            perm[q] = q + 1;
+        }
+
+        perm[nd - 1] = 0;
+        pd.ptr = perm;
+        pd.len = nd;
+        t = PyArray_Transpose((PyArrayObject*)view, &pd);
+
+        if (t == NULL) {
+            return -1;
+        }
+
+        col = (PyArrayObject*)PyArray_NewCopy((PyArrayObject*)t, NPY_CORDER);
+        Py_DECREF(t);
+    } else {
+        col = (PyArrayObject*)PyArray_NewCopy((PyArrayObject*)view, NPY_CORDER);
+    }
+
+    if (col == NULL) {
+        return -1;
+    }
+
+    if (PyArray_TYPE(col) == NPY_BOOL) {
+        npy_intp b, n = PyArray_NBYTES(col);
+        const npy_bool* v = (const npy_bool*)PyArray_DATA(col);
+
+        for (b = 0; b < n; b++) {
+            WRITE_CHAR_OR_BAIL(v[b] ? TYPE_BOOL_TRUE : TYPE_BOOL_FALSE);
+        }
+    } else if (PyArray_NBYTES(col) > 0) {
+        WRITE_OR_BAIL((char*)PyArray_DATA(col), PyArray_NBYTES(col));
+    }
+
+    Py_DECREF(col);
+    return 0;
+
+bail:
+    Py_XDECREF(col);
+    return -1;
+}
+
+/* Whether a nested field's dtype has a boolean leaf (written as T/F, not as its memory) */
+static int _soa_has_bool_leaf(PyArray_Descr* d) {
+    PyObject* names = PyObject_GetAttrString((PyObject*)d, "names");
+    PyObject* fields = NULL;
+    Py_ssize_t k;
+    int found = 0;
+
+    if (names == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+
+    if (names == Py_None) {
+        PyObject* base = PyObject_GetAttrString((PyObject*)d, "base");
+        found = base && DESCR_TYPE_NUM((PyArray_Descr*)base) == NPY_BOOL;
+        Py_XDECREF(base);
+        Py_DECREF(names);
+        PyErr_Clear();
+        return found;
+    }
+
+    fields = PyObject_GetAttrString((PyObject*)d, "fields");
+
+    for (k = 0; fields && !found && k < PyTuple_GET_SIZE(names); k++) {
+        PyObject* info = PyObject_GetItem(fields, PyTuple_GET_ITEM(names, k));
+
+        if (info) {
+            found = _soa_has_bool_leaf((PyArray_Descr*)PyTuple_GET_ITEM(info, 0));
+            Py_DECREF(info);
+        }
+    }
+
+    Py_XDECREF(fields);
+    Py_DECREF(names);
+    PyErr_Clear();
+    return found;
+}
+
+/* A numeric or boolean sub-array field (each element a leaf column of its own) */
+static int _is_leaf_subarray(PyArray_Descr* fd) {
+    PyObject* sub = PyObject_GetAttrString((PyObject*)fd, "subdtype");
+    int r = 0;
+
+    if (sub && sub != Py_None && PyTuple_Check(sub) && PyTuple_GET_SIZE(sub) >= 2) {
+        int bt = DESCR_TYPE_NUM((PyArray_Descr*)PyTuple_GET_ITEM(sub, 0));
+        r = !_is_string_type(bt) && (bt == NPY_BOOL || _get_soa_type_marker(bt) >= 0);
+    }
+
+    Py_XDECREF(sub);
+    PyErr_Clear();
+    return r;
+}
+
 static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int is_row_major) {
     PyArray_Descr* dtype = PyArray_DESCR(arr);
     PyObject* names = NULL, *fields = NULL;
@@ -879,9 +1050,10 @@ static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int
     /* Per-field info */
     Py_ssize_t* field_offset = NULL;
     Py_ssize_t* field_itemsize = NULL;
-    int* field_type = NULL;  /* 0=numeric, 1=bool, 2=string */
+    int* field_type = NULL;  /* 0=numeric, 1=bool, 2=string, 3=nested object */
     _string_field_info_t* str_info = NULL;
     PyObject** str_values = NULL;
+    PyObject** nested_view = NULL;
 
     BAIL_ON_NULL(names = PyObject_GetAttrString((PyObject*)dtype, "names"));
     BAIL_ON_NULL(fields = PyObject_GetAttrString((PyObject*)dtype, "fields"));
@@ -922,6 +1094,8 @@ static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int
 
         if (type_num == NPY_BOOL) {
             field_type[i] = 1;
+        } else if (PyDataType_HASFIELDS(fd) || _is_leaf_subarray(fd)) {
+            field_type[i] = 3;
         } else if (_is_string_type(type_num)) {
             field_type[i] = 2;
 
@@ -1026,11 +1200,32 @@ static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int
             int ret = _write_string_value(val, &str_info[fi], ri, buffer); \
             Py_DECREF(val); \
             if (ret != 0) goto bail; \
+        } else if (field_type[fi] == 3 && nested_view[fi] != NULL) { \
+            /* a nested object with boolean leaves: this record's leaves, booleans as T/F */ \
+            PyObject* one = PySequence_GetSlice(nested_view[fi], ri, ri + 1); \
+            int ret = one ? _soa_write_leaf_columns(one, buffer) : -1; \
+            Py_XDECREF(one); \
+            if (ret != 0) goto bail; \
         } else { \
             void* ptr = (char*)PyArray_GETPTR1(flat, ri) + field_offset[fi]; \
             WRITE_OR_BAIL((char*)ptr, field_itemsize[fi]); \
         } \
     } while(0)
+
+    /* the values of each nested object field (a view of every record's) */
+    BAIL_ON_NULL(nested_view = calloc(nf, sizeof(PyObject*)));
+
+    for (i = 0; i < nf; i++) {
+        if (field_type[i] == 3) {
+            PyObject* info = PyObject_GetItem(fields, PyTuple_GET_ITEM(names, i));
+            int has_bool = info ? _soa_has_bool_leaf((PyArray_Descr*)PyTuple_GET_ITEM(info, 0)) : 0;
+            Py_XDECREF(info);
+
+            if (!is_row_major || has_bool) {
+                BAIL_ON_NULL(nested_view[i] = PyObject_GetItem((PyObject*)flat, PyTuple_GET_ITEM(names, i)));
+            }
+        }
+    }
 
     if (is_row_major) {
         for (j = 0; j < count; j++)
@@ -1038,10 +1233,17 @@ static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int
                 WRITE_FIELD(i, j);
             }
     } else {
-        for (i = 0; i < nf; i++)
+        for (i = 0; i < nf; i++) {
+            if (field_type[i] == 3) {
+                /* a nested object: one column per leaf field, in schema order (B layout) */
+                BAIL_ON_NONZERO(_soa_write_leaf_columns(nested_view[i], buffer));
+                continue;
+            }
+
             for (j = 0; j < count; j++) {
                 WRITE_FIELD(i, j);
             }
+        }
     }
 
 #undef WRITE_FIELD
@@ -1087,8 +1289,10 @@ static int _encode_soa(PyArrayObject* arr, _bjdata_encoder_buffer_t* buffer, int
     for (i = 0; i < nf; i++) {
         Py_XDECREF(str_info[i].dict_list);
         Py_XDECREF(str_values[i]);
+        Py_XDECREF(nested_view[i]);
     }
 
+    free(nested_view);
     free(field_offset);
     free(field_itemsize);
     free(field_type);
@@ -1115,6 +1319,14 @@ bail:
         }
 
         free(str_values);
+    }
+
+    if (nested_view) {
+        for (i = 0; i < nf; i++) {
+            Py_XDECREF(nested_view[i]);
+        }
+
+        free(nested_view);
     }
 
     free(field_offset);

@@ -58,6 +58,8 @@ typedef struct _bjdata_decoder_buffer_t {
 /******************************************************************************/
 
 
+#define SOA_MAX_SUBDIMS 16
+
 /* SOA schema field structure - represents a single field in an SOA schema */
 typedef struct _soa_field_t {
     char* name;
@@ -68,6 +70,8 @@ typedef struct _soa_field_t {
 
     /* Sub-array support */
     Py_ssize_t num_elem;         /* Number of elements (>1 for sub-arrays) */
+    Py_ssize_t shape[SOA_MAX_SUBDIMS]; /* a sub-array's dimensions ([[TTT][TTT]] is 2x3) */
+    int shape_nd;                /* number of them (0 for a scalar) */
 
     /* String encoding support */
     int str_encoding;            /* SOA_STRING_FIXED/DICT/OFFSET, or -1 if not string */
