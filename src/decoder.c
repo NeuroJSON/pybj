@@ -609,6 +609,29 @@ bail:
     return -1;
 }
 
+static PyObject* _decode_float16(_bjdata_decoder_buffer_t* buffer) {
+    const char* raw;
+    unsigned int h, e, m;
+    double v;
+    READ_OR_BAIL(2, raw, "float16");
+    h = buffer->prefs.islittle ? ((unsigned char)raw[0] | ((unsigned char)raw[1] << 8)) : ((unsigned char)raw[1] | ((unsigned char)raw[0] << 8));
+    e = (h >> 10) & 0x1F;
+    m = h & 0x3FF;
+
+    if (e == 0) {
+        v = ldexp((double)m, -24);              // subnormal (or zero)
+    } else if (e == 31) {
+        v = m ? Py_NAN : Py_HUGE_VAL;
+    } else {
+        v = ldexp((double)(m | 0x400), (int)e - 25);
+    }
+
+    return PyFloat_FromDouble((h & 0x8000) ? -v : v);
+
+bail:
+    return NULL;
+}
+
 static PyObject* _decode_float32(_bjdata_decoder_buffer_t* buffer) {
     const char* raw;
     double value;
@@ -2075,6 +2098,8 @@ PyObject* _bjdata_decode_value(_bjdata_decoder_buffer_t* buffer, char* given_mar
             RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_uint8(buffer), "uint8");
 
         case TYPE_FLOAT16:
+            RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_float16(buffer), "float16");
+
         case TYPE_UINT16:
             RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_uint16_32(buffer, 2), "uint16");
 

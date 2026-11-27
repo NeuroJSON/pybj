@@ -509,7 +509,8 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
             True,
         )
 
-        self.assertEqual((self.bjdloadb(self.bjddumpb(np.float16(2.2))) == 16486), True)
+        # a float16 scalar decodes as the number, not its raw bits (16486)
+        self.assertEqual(self.bjdloadb(self.bjddumpb(np.float16(2.2))), float(np.float16(2.2)))
         self.assertEqual(
             (self.bjdloadb(self.bjddumpb(np.float32(2.2))) == np.float32(2.2)), True
         )
@@ -2954,6 +2955,12 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
         result = self.bjdloadb(empty_obj_count)
         self.assertEqual(result, {})
 
+
+    # ---- BJData spec conformance (Draft 4) ----
+
+    def test_spec_float16_scalar(self):
+        self.assertEqual(self.bjdloadb(b"[h" + pack("<e", 1.5) + b"]"), [1.5])
+        self.assertEqual(self.bjdloadb(b"h" + pack("<e", -0.25)), -0.25)
 
 @skipUnless(EXTENSION_ENABLED, "Extension not enabled")
 class TestEncodeDecodePlainExt(TestEncodeDecodePlain):
