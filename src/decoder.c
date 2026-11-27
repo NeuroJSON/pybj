@@ -117,6 +117,8 @@ typedef struct {
     int invalid;      // indicates the parameter specification is invalid
     int is_soa;       // indicates this is an SOA format container
     _soa_schema_t* soa_schema;
+    // N-D array dimensions given as [[...]]: the payload is column-major
+    int colmajor;
 } _container_params_t;
 
 /* Buffer read functions */
@@ -136,7 +138,9 @@ static PyObject* _decode_high_prec(_bjdata_decoder_buffer_t* buffer);
 static long long _decode_int_non_negative(_bjdata_decoder_buffer_t* buffer, char* given_marker);
 static PyObject* _decode_char(_bjdata_decoder_buffer_t* buffer);
 static PyObject* _decode_string(_bjdata_decoder_buffer_t* buffer);
-static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffer, int in_mapping, unsigned int* ndim, long long** dims);
+static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffer, int in_mapping, unsigned int* ndim, long long** dims, char first);
+static int _count_fits(_bjdata_decoder_buffer_t* buffer, long long count, long long bytelen);
+static int _nodata_count_fits(_bjdata_decoder_buffer_t* buffer, long long count);
 static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer);
 static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer);
 static PyObject* _decode_object(_bjdata_decoder_buffer_t* buffer);
@@ -607,6 +611,26 @@ static long long _decode_int_non_negative(_bjdata_decoder_buffer_t* buffer, char
 bail:
     Py_XDECREF(int_obj);
     return -1;
+}
+
+
+static int _count_fits(_bjdata_decoder_buffer_t* buffer, long long count, long long bytelen) {
+    // only an in-memory input knows how much is left
+    if (buffer->read_func != _decoder_buffer_read_fixed) {
+        return 1;
+    }
+
+    return count <= (long long)(buffer->view.len - buffer->total_read) / bytelen;
+}
+
+// items of a zero-length type (Z T F) take no input: a few bytes could ask for any number of
+// them. Up to 2^20 of them, or 64 per byte left, are allowed (2^24 from a stream)
+static int _nodata_count_fits(_bjdata_decoder_buffer_t* buffer, long long count) {
+    if (buffer->read_func != _decoder_buffer_read_fixed) {
+        return count <= (1LL << 24);
+    }
+
+    return count <= (1LL << 20) || count / 64 <= (long long)(buffer->view.len - buffer->total_read);
 }
 
 static PyObject* _decode_float16(_bjdata_decoder_buffer_t* buffer) {
@@ -1536,12 +1560,16 @@ bail:
 
 /******************************************************************************/
 
-static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffer, int in_mapping,
-        unsigned int* nd_ndim, long long** nd_dims) {
+static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffer, int in_mapping, unsigned int* nd_ndim, long long** nd_dims, char first) {
     _container_params_t params = {0};
     char marker;
 
-    READ_CHAR_OR_BAIL(marker, "container type, count or 1st key/value type");
+    // fixed type for all values (first: that marker, already read)
+    if (first) {
+        marker = first;
+    } else {
+        READ_CHAR_OR_BAIL(marker, "container type, count or 1st key/value type");
+    }
 
     if (CONTAINER_TYPE == marker) {
         READ_CHAR_OR_BAIL(marker, "container type");
@@ -1568,8 +1596,8 @@ static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffe
             case TYPE_NULL:
             case TYPE_BOOL_TRUE:
             case TYPE_BOOL_FALSE:
-            case TYPE_CHAR:
             case TYPE_STRING:
+            case TYPE_CHAR:
             case TYPE_INT8:
             case TYPE_UINT8:
             case TYPE_INT16:
@@ -1606,7 +1634,22 @@ static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffe
 
         if (ARRAY_START == marker && nd_ndim != NULL) {
             long long length = 0, i;
-            _container_params_t dims = _get_container_params(buffer, 0, NULL, NULL);
+            char next;
+            _container_params_t dims;
+            // [[...]]: the dimensions of a column-major array
+            READ_CHAR_OR_BAIL(next, "optimized ND-array dimension");
+
+            if (ARRAY_START == next) {
+                params.colmajor = 1;
+                dims = _get_container_params(buffer, 0, NULL, NULL, 0);
+            } else {
+                dims = _get_container_params(buffer, 0, NULL, NULL, next);
+            }
+
+            if (dims.invalid) {
+                goto bail;
+            }
+
             params.count = 1;
 
             if (dims.counting) {
@@ -1642,6 +1685,14 @@ static _container_params_t _get_container_params(_bjdata_decoder_buffer_t* buffe
 
                 *nd_ndim = i;
                 *nd_dims = (long long*)realloc(*nd_dims, sizeof(long long) * i);
+            }
+
+            if (params.colmajor) {
+                READ_CHAR_OR_BAIL(next, "end of column-major ND-array dimensions");
+
+                if (ARRAY_END != next) {
+                    RAISE_DECODER_EXCEPTION("Column-major ND-array dimensions must end with ]]");
+                }
             }
         } else
 #endif
@@ -1703,7 +1754,7 @@ static PyObject* _no_data_type(char type) {
 static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer) {
     unsigned int ndims = 0;
     long long* dims = NULL;
-    _container_params_t params = _get_container_params(buffer, 0, &ndims, &dims);
+    _container_params_t params = _get_container_params(buffer, 0, &ndims, &dims, 0);
     PyObject* list = NULL;
     PyObject* value = NULL;
     char marker;
@@ -1722,9 +1773,25 @@ static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer) {
     marker = params.marker;
 
     if (params.counting) {
-        /* Byte array special case */
-        if (((buffer->prefs.uint8_bytes ? TYPE_UINT8 : TYPE_BYTE) == params.type) &&
-                !buffer->prefs.no_bytes && ndims == 0) {
+        // a count larger than the input left would only allocate memory for nothing (every item
+        // takes at least one byte; a typed one its size)
+        {
+            int bl = 1;
+
+            if (TYPE_NONE != params.type && _is_fixed_len_type(params.type)) {
+                _get_type_info(params.type, &bl);
+            }
+
+            // (untyped: the first item's marker has been read already)
+            long long need = (TYPE_NONE == params.type && params.count > 0) ? params.count - 1 : params.count;
+
+            if (_is_no_data_type(params.type) ? !_nodata_count_fits(buffer, params.count) : !_count_fits(buffer, need, bl < 1 ? 1 : bl)) {
+                RAISE_DECODER_EXCEPTION("Container count exceeds the remaining input");
+            }
+        }
+
+        // special case - byte array
+        if (((buffer->prefs.uint8_bytes ? TYPE_UINT8 : TYPE_BYTE) == params.type) && !buffer->prefs.no_bytes && ndims == 0) {
             BAIL_ON_NULL(list = PyBytes_FromStringAndSize(NULL, params.count));
             READ_INTO_OR_BAIL(params.count, PyBytes_AS_STRING(list), "bytes array");
             free(dims);
@@ -1739,13 +1806,26 @@ static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer) {
             PyArrayObject* jdarray = NULL;
 
             for (unsigned int i = 0; i < ndims; i++) {
-                arraydim[i] = dims[i];
+                // column-major: the payload is the row-major array of the reversed dimensions
+                arraydim[i] = params.colmajor ? dims[ndims - 1 - i] : dims[i];
             }
 
             BAIL_ON_NULL(jdarray = (PyArrayObject*)PyArray_SimpleNew(ndims, arraydim, pytype));
             READ_INTO_OR_BAIL(bytelen * params.count, (char*)PyArray_DATA(jdarray), "ND array");
             free(arraydim);
-            free(dims);
+
+            if (dims) {
+                free(dims);
+                dims = NULL;
+            }
+
+            if (params.colmajor) {
+                // its transpose: the array of the given dimensions, Fortran-ordered in memory
+                PyObject* t = PyArray_Transpose(jdarray, NULL);
+                Py_DECREF(jdarray);
+                return t;
+            }
+
             return PyArray_Return(jdarray);
         }
 
@@ -1880,7 +1960,7 @@ bail:
 }
 
 static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer) {
-    _container_params_t params = _get_container_params(buffer, 1, NULL, NULL);
+    _container_params_t params = _get_container_params(buffer, 1, NULL, NULL, 0);
     PyObject* obj = NULL;
     PyObject* list = NULL;
     PyObject* key = NULL;
@@ -1982,7 +2062,7 @@ bail:
 }
 
 static PyObject* _decode_object(_bjdata_decoder_buffer_t* buffer) {
-    _container_params_t params = _get_container_params(buffer, 1, NULL, NULL);
+    _container_params_t params = _get_container_params(buffer, 1, NULL, NULL, 0);
     PyObject* obj = NULL;
     PyObject* newobj = NULL;
     PyObject* key = NULL;

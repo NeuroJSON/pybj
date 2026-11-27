@@ -2972,11 +2972,28 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
         self.assertEqual(self.bjdloadb(b"{$U#U\x01U\x01aN"), {"a": 78})  # 'N' is a payload byte
         self.assertEqual(self.bjdloadb(b"[NU\x01NNU\x02N]"), [1, 2])
 
+    def test_spec_column_major_nd(self):
+        payload = pack("<6i", *range(6))
+        for dims in (b"[[U\x02U\x03]]", b"[[$U#U\x02\x02\x03]"):
+            got = self.bjdloadb(b"[$l#" + dims + payload)
+            self.assertEqual(got.shape, (2, 3))
+            self.assertEqual(got.tolist(), [[0, 2, 4], [1, 3, 5]])
+
     def test_spec_all_roots(self):
         raw = b"[U\x01]NN{U\x01aU\x02}C\x41"
         self.assertEqual(self.bjdloadb(raw), [1])
         self.assertEqual(self.bjdloadb(raw, allroots=True), [[1], {"a": 2}, "A"])
         self.assertEqual(self.bjdloadb(b"T", allroots=True), [True])
+
+    def test_spec_empty_nd_keeps_shape(self):
+        self.assertEqual(self.bjdloadb(b"[$D#[$U#U\x02\x00\x03").shape, (0, 3))
+
+    def test_spec_counts_bounded_by_input(self):
+        for raw in (b"[$Z#L" + pack("<q", 2**40), b"[$D#L" + pack("<q", 2**40)):
+            # (from a stream, whose length is unknown, the C extension can only fail to allocate)
+            with self.assertRaises((DecoderException, MemoryError)):
+                self.bjdloadb(raw)
+        self.assertEqual(self.bjdloadb(b"[$Z#U\x05"), [None] * 5)
 
 @skipUnless(EXTENSION_ENABLED, "Extension not enabled")
 class TestEncodeDecodePlainExt(TestEncodeDecodePlain):

@@ -371,6 +371,14 @@ __METHOD_MAP = {
 }
 
 
+def __remaining(fp_read):
+    """Bytes left in an in-memory input (loadb), else None (a stream does not say)"""
+    src = getattr(fp_read, "__self__", None)
+    if isinstance(src, BytesIO):
+        return len(src.getbuffer()) - src.tell()
+    return None
+
+
 def prodlist(mylist):
     result = 1
     for x in mylist:
@@ -794,6 +802,7 @@ def __get_container_params(
 ):
     marker = fp_read(1)
     dims = []
+    colmajor = False
     if marker == CONTAINER_TYPE:
         marker = fp_read(1)
 
@@ -801,7 +810,7 @@ def __get_container_params(
         if marker == OBJECT_START:
             # This is SOA format - decode schema
             schema = __decode_soa_schema(fp_read, intern_object_keys, islittle)
-            return marker, True, -1, schema, [], True  # -1 count signals SOA
+            return marker, True, -1, schema, [], True, False  # -1 count signals SOA
 
         if marker not in __TYPES:
             raise DecoderException("Invalid container type")
@@ -821,6 +830,14 @@ def __get_container_params(
                 intern_object_keys,
                 islittle,
             )
+            # [[...]]: the dimensions of a column-major array
+            colmajor = len(dims) == 1 and (
+                isinstance(dims[0], (list, tuple)) or hasattr(dims[0], "ndim")
+            )
+            if colmajor:
+                dims = [int(x) for x in list(dims[0])]
+            else:
+                dims = [int(x) for x in list(dims)]
             count = prodlist(dims)
         else:
             count = __decode_int_non_negative(fp_read, marker, islittle)
@@ -844,7 +861,7 @@ def __get_container_params(
         counting = False
     else:
         raise DecoderException("Container type without count")
-    return marker, counting, count, type_, dims, False
+    return marker, counting, count, type_, dims, False, colmajor
 
 
 def __decode_object(
@@ -868,11 +885,11 @@ def __decode_object(
     )
 
     # Check if this is SOA format
-    if len(result) == 6 and result[5]:  # is_soa flag
+    if result[5]:  # is_soa flag
         schema = result[3]
         return __decode_soa(fp_read, schema, False, intern_object_keys, islittle)
 
-    marker, counting, count, type_, dims, _ = result
+    marker, counting, count, type_, dims, _, _ = result
     has_pairs_hook = object_pairs_hook is not None
     obj = [] if has_pairs_hook else {}
 
@@ -977,14 +994,19 @@ def __decode_array(
     )
 
     # Check if this is SOA format (row-major)
-    if len(result) == 6 and result[5]:  # is_soa flag
+    if result[5]:  # is_soa flag
         schema = result[3]
         return __decode_soa(fp_read, schema, True, intern_object_keys, islittle)
 
-    marker, counting, count, type_, dims, _ = result
+    marker, counting, count, type_, dims, _, colmajor = result
 
-    # special case - no data (None or bool)
+    # special case - no data (None or bool): the items take no input, so a few bytes could ask
+    # for any amount of memory. Up to 2^20 of them, or 64 per byte left, are allowed (2^24 from
+    # a stream)
     if type_ in __TYPES_NO_DATA:
+        left = __remaining(fp_read)
+        if count > (1 << 24) if left is None else (count > (1 << 20) and count // 64 > left):
+            raise DecoderException("Container count exceeds the remaining input")
         return [__METHOD_MAP[type_](fp_read, type_, islittle)] * count
 
     # special case - bytes array
@@ -998,6 +1020,10 @@ def __decode_array(
             raise DecoderException("Container bytes array too short")
         return container
 
+    if type_ in __TYPES_FIXLEN and count == 0 and len(dims) > 0:
+        # an empty N-D typed array: its type and shape kept
+        return npzeros(dims, dtype=npdtype(__DTYPE_MAP[type_]))
+
     if type_ in __TYPES_FIXLEN and count > 0:
         if hasattr(count, "dtype"):
             container = fp_read(count.item() * __DTYPELEN_MAP[type_])
@@ -1009,7 +1035,11 @@ def __decode_array(
         # container=typedarray(__DTYPE_MAP[type_], container)
         if len(dims) > 0:
             container = buffer2numpy(container, dtype=npdtype(__DTYPE_MAP[type_]))
-            container = container.reshape(dims)
+            if colmajor:
+                # the payload is the row-major array of the reversed dimensions
+                container = container.reshape(dims[::-1]).T
+            else:
+                container = container.reshape(dims)
         else:
             container = buffer2numpy(container, dtype=npdtype(__DTYPE_MAP[type_]))
         return container
