@@ -85,7 +85,7 @@ COMPILE_ARGS = ["-std=c99", "-DUSE__BJDATA", "-DNPY_NO_DEPRECATED_API", "-DNPY_1
 
 setup(
     name="bjdata",
-    version="0.6.6",
+    version="0.6.7",
     description="Binary JData and UBJSON encoder/decoder",
     long_description=load_description("README.md"),
     long_description_content_type="text/markdown",
