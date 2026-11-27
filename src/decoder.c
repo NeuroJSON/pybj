@@ -1858,6 +1858,27 @@ bail:
         }\
     }
 
+/* An object member's value: a no-op may take the place of a key, never of the value after one
+ * (spec, No-Op). fixed_type: the object's value type (its payload bytes carry no markers). */
+static PyObject* _decode_member_value(_bjdata_decoder_buffer_t* buffer, char* fixed_type) {
+    char marker;
+
+    if (NULL != fixed_type) {
+        return _bjdata_decode_value(buffer, fixed_type);
+    }
+
+    READ_CHAR_OR_BAIL(marker, "Type marker");
+
+    if (TYPE_NOOP == marker) {
+        RAISE_DECODER_EXCEPTION("A no-op between an object key and its value");
+    }
+
+    return _bjdata_decode_value(buffer, &marker);
+
+bail:
+    return NULL;
+}
+
 static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer) {
     _container_params_t params = _get_container_params(buffer, 1, NULL, NULL);
     PyObject* obj = NULL;
@@ -1912,7 +1933,7 @@ static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer
                 }
 
                 DECODE_OBJECT_KEY_OR_RAISE("sized", intern);
-                BAIL_ON_NULL(value = _bjdata_decode_value(buffer, fixed_type));
+                BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
                 BAIL_ON_NULL(item = PyTuple_Pack(2, key, value));
                 Py_CLEAR(key);
                 Py_CLEAR(value);
@@ -1936,7 +1957,7 @@ static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer
             }
 
             DECODE_OBJECT_KEY_OR_RAISE("unsized", intern);
-            BAIL_ON_NULL(value = _bjdata_decode_value(buffer, fixed_type));
+            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
             BAIL_ON_NULL(item = PyTuple_Pack(2, key, value));
             Py_CLEAR(key);
             Py_CLEAR(value);
@@ -2008,7 +2029,7 @@ static PyObject* _decode_object(_bjdata_decoder_buffer_t* buffer) {
             }
 
             DECODE_OBJECT_KEY_OR_RAISE("sized/unsized", intern);
-            BAIL_ON_NULL(value = _bjdata_decode_value(buffer, fixed_type));
+            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
             BAIL_ON_NONZERO(PyDict_SetItem(obj, key, value));
             Py_CLEAR(key);
             Py_CLEAR(value);
@@ -2060,6 +2081,12 @@ PyObject* _bjdata_decode_value(_bjdata_decoder_buffer_t* buffer, char* given_mar
         READ_CHAR_OR_BAIL(marker, "Type marker");
     } else {
         marker = *given_marker;
+    }
+
+    // no-op markers before a value: between array elements and the roots of a stream (an object's
+    // members reject one after a key, see _decode_member_value)
+    while (TYPE_NOOP == marker) {
+        READ_CHAR_OR_BAIL(marker, "Type marker (after no-op)");
     }
 
     switch (marker) {

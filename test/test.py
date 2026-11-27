@@ -2962,6 +2962,16 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
         self.assertEqual(self.bjdloadb(b"[h" + pack("<e", 1.5) + b"]"), [1.5])
         self.assertEqual(self.bjdloadb(b"h" + pack("<e", -0.25)), -0.25)
 
+    def test_spec_noop_placement(self):
+        # a no-op takes the place of a key or an array element, never of the value after a key
+        for raw in (b"{U\x01aNU\x07}", b"{#U\x01U\x01aNU\x07", b"{U\x01aNNNU\x07U\x01bU\x08}"):
+            with self.assertRaises(DecoderException):
+                self.bjdloadb(raw)
+        self.assertEqual(self.bjdloadb(b"{NU\x01aU\x07NNU\x01bU\x08N}"), {"a": 7, "b": 8})
+        self.assertEqual(self.bjdloadb(b"{#U\x02NU\x01aU\x07NU\x01bU\x08"), {"a": 7, "b": 8})
+        self.assertEqual(self.bjdloadb(b"{$U#U\x01U\x01aN"), {"a": 78})  # 'N' is a payload byte
+        self.assertEqual(self.bjdloadb(b"[NU\x01NNU\x02N]"), [1, 2])
+
     def test_spec_all_roots(self):
         raw = b"[U\x01]NN{U\x01aU\x02}C\x41"
         self.assertEqual(self.bjdloadb(raw), [1])

@@ -907,6 +907,9 @@ def __decode_object(
         # decode key for object
         key = __decode_object_key(fp_read, marker, intern_object_keys, le)
         marker = fp_read(1) if type_ == TYPE_NONE else type_
+        # a no-op may take the place of a key, never of the value after one (spec, No-Op)
+        if marker == TYPE_NOOP and type_ == TYPE_NONE:
+            raise DecoderException("A no-op between an object key and its value")
 
         # decode value
         try:
