@@ -1080,6 +1080,7 @@ def load(
     object_pairs_hook=None,
     intern_object_keys=False,
     islittle=True,
+    allroots=False,
 ):
     """Decodes and returns BJData/UBJSON from the given file-like object
 
@@ -1106,6 +1107,11 @@ def load(
         islittle (1 or 0): default is 1 for little-endian for all numerics (for
                             BJData Draft 4), change to 0 to use big-endian
                             (for UBJSON & BJData Draft 1)
+
+        allroots (bool): If set, every root of the input is decoded and a list of them
+                         returned (a BJData file may hold several, as concatenated JSON
+                         does; a JSON-Mmap file holds its table first). By default only the
+                         first value is decoded, and a stream is left at the next one.
 
     Returns:
         Decoded object
@@ -1156,54 +1162,52 @@ def load(
 
     newobj = []
 
+    # the first value of the input (a stream is left at the next one); with allroots, every
+    # root of it as a list (a file may hold several, as concatenated JSON does, and a JSON-Mmap
+    # file holds its table first). No-op markers before and between them are skipped
     while True:
         marker = fp_read(1)
         if len(marker) == 0:
             break
+        if marker == TYPE_NOOP:
+            continue
         try:
-            try:
-                return __METHOD_MAP[marker](fp_read, marker, islittle)
-            except KeyError:
-                pass
             if marker == ARRAY_START:
-                newobj.append(
-                    __decode_array(
-                        fp_read,
-                        bool(no_bytes),
-                        bool(uint8_bytes),
-                        object_hook,
-                        object_pairs_hook,
-                        intern_object_keys,
-                        islittle,
-                    )
+                value = __decode_array(
+                    fp_read,
+                    bool(no_bytes),
+                    bool(uint8_bytes),
+                    object_hook,
+                    object_pairs_hook,
+                    intern_object_keys,
+                    islittle,
                 )
-            if marker == OBJECT_START:
-                newobj.append(
-                    __decode_object(
-                        fp_read,
-                        bool(no_bytes),
-                        bool(uint8_bytes),
-                        object_hook,
-                        object_pairs_hook,
-                        intern_object_keys,
-                        islittle,
-                    )
+            elif marker == OBJECT_START:
+                value = __decode_object(
+                    fp_read,
+                    bool(no_bytes),
+                    bool(uint8_bytes),
+                    object_hook,
+                    object_pairs_hook,
+                    intern_object_keys,
+                    islittle,
                 )
-            raise DecoderException("Invalid marker")
-        except DecoderException as ex:
-            if len(newobj) > 0:
-                pass
+            elif marker in __METHOD_MAP:
+                value = __METHOD_MAP[marker](fp_read, marker, islittle)
             else:
-                raise_from(
-                    DecoderException(
-                        ex.args[0],
-                        position=(fp.tell() if hasattr(fp, "tell") else None),
-                    ),
-                    ex,
-                )
-    if len(newobj) == 1:
-        newobj = newobj[0]
-    elif len(newobj) == 0:
+                raise DecoderException("Invalid marker")
+        except DecoderException as ex:
+            raise_from(
+                DecoderException(
+                    ex.args[0],
+                    position=(fp.tell() if hasattr(fp, "tell") else None),
+                ),
+                ex,
+            )
+        newobj.append(value)
+        if not allroots:
+            return value
+    if len(newobj) == 0:
         raise DecoderException("Empty data")
 
     return newobj
@@ -1217,6 +1221,7 @@ def loadb(
     object_pairs_hook=None,
     intern_object_keys=False,
     islittle=True,
+    allroots=False,
 ):
     """Decodes and returns BJData/UBJSON from the given bytes or bytesarray object. See
     load() for available arguments."""
@@ -1229,4 +1234,5 @@ def loadb(
             object_pairs_hook=object_pairs_hook,
             intern_object_keys=intern_object_keys,
             islittle=islittle,
+            allroots=allroots,
         )

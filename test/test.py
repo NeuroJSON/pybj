@@ -2962,6 +2962,12 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
         self.assertEqual(self.bjdloadb(b"[h" + pack("<e", 1.5) + b"]"), [1.5])
         self.assertEqual(self.bjdloadb(b"h" + pack("<e", -0.25)), -0.25)
 
+    def test_spec_all_roots(self):
+        raw = b"[U\x01]NN{U\x01aU\x02}C\x41"
+        self.assertEqual(self.bjdloadb(raw), [1])
+        self.assertEqual(self.bjdloadb(raw, allroots=True), [[1], {"a": 2}, "A"])
+        self.assertEqual(self.bjdloadb(b"T", allroots=True), [True])
+
 @skipUnless(EXTENSION_ENABLED, "Extension not enabled")
 class TestEncodeDecodePlainExt(TestEncodeDecodePlain):
     @staticmethod

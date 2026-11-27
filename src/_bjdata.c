@@ -158,12 +158,71 @@ bail:
 
 /******************************************************************************/
 
+/* Every root of the input (a file may hold several, as concatenated JSON does, and a JSON-Mmap
+ * file holds its table first), as a list; no-op markers between them skipped. A root that fails
+ * to decode is an error */
+static PyObject* _bjdata_decode_roots(_bjdata_decoder_buffer_t* buffer) {
+    PyObject* first = NULL;
+    PyObject* list = NULL;
+    PyObject* value = NULL;
+
+    BAIL_ON_NULL(first = _bjdata_decode_value(buffer, NULL));
+
+    for (;;) {
+        Py_ssize_t len = 1;
+        const char* raw = buffer->read_func(buffer, &len, NULL);
+        char marker;
+
+        if (NULL == raw || 0 == len) {
+            if (PyErr_Occurred()) {
+                goto bail;
+            }
+
+            break;              // the end of the input
+        }
+
+        marker = raw[0];
+
+        if ('N' == marker) {
+            continue;
+        }
+
+        BAIL_ON_NULL(value = _bjdata_decode_value(buffer, &marker));
+
+        if (NULL == list) {
+            BAIL_ON_NULL(list = PyList_New(0));
+            BAIL_ON_NONZERO(PyList_Append(list, first));
+            Py_CLEAR(first);
+        }
+
+        BAIL_ON_NONZERO(PyList_Append(list, value));
+        Py_CLEAR(value);
+    }
+
+    if (NULL == list) {
+        BAIL_ON_NULL(list = PyList_New(0));
+        BAIL_ON_NONZERO(PyList_Append(list, first));
+        Py_CLEAR(first);
+    }
+
+    return list;
+
+bail:
+    Py_XDECREF(first);
+    Py_XDECREF(list);
+    Py_XDECREF(value);
+    return NULL;
+}
+
 PyDoc_STRVAR(_bjdata_load__doc__, "See pure Python version (encoder.load) for documentation.");
 #define FUNC_DEF_LOAD {"load", (PyCFunction)_bjdata_load, METH_VARARGS | METH_KEYWORDS, _bjdata_load__doc__}
 static PyObject*
 _bjdata_load(PyObject* self, PyObject* args, PyObject* kwargs) {
-    static const char* format = "O|iOOiii:load";
-    static char* keywords[] = {"fp", "no_bytes", "object_hook", "object_pairs_hook", "intern_object_keys", "islittle", "uint8_bytes", NULL};
+    static const char* format = "O|iOOiiii:load";
+    static char* keywords[] = {"fp", "no_bytes", "object_hook", "object_pairs_hook", "intern_object_keys", "islittle", "uint8_bytes",
+                               "allroots", NULL
+                              };
+    int allroots = 0;
 
     _bjdata_decoder_buffer_t* buffer = NULL;
     _bjdata_decoder_prefs_t prefs = _bjdata_decoder_prefs_defaults;
@@ -175,7 +234,7 @@ _bjdata_load(PyObject* self, PyObject* args, PyObject* kwargs) {
     UNUSED(self);
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, format, keywords, &fp, &prefs.no_bytes,  &prefs.object_hook,
-                                     &prefs.object_pairs_hook, &prefs.intern_object_keys, &prefs.islittle, &prefs.uint8_bytes)) {
+                                     &prefs.object_pairs_hook, &prefs.intern_object_keys, &prefs.islittle, &prefs.uint8_bytes, &allroots)) {
         goto bail;
     }
 
@@ -204,7 +263,7 @@ _bjdata_load(PyObject* self, PyObject* args, PyObject* kwargs) {
     Py_CLEAR(fp_read);
     Py_CLEAR(fp_seek);
 
-    BAIL_ON_NULL(obj = _bjdata_decode_value(buffer, NULL));
+    BAIL_ON_NULL(obj = allroots ? _bjdata_decode_roots(buffer) : _bjdata_decode_value(buffer, NULL));
     BAIL_ON_NONZERO(_bjdata_decoder_buffer_free(&buffer));
     return obj;
 
@@ -220,8 +279,11 @@ PyDoc_STRVAR(_bjdata_loadb__doc__, "See pure Python version (encoder.loadb) for 
 #define FUNC_DEF_LOADB {"loadb", (PyCFunction)_bjdata_loadb, METH_VARARGS | METH_KEYWORDS, _bjdata_loadb__doc__}
 static PyObject*
 _bjdata_loadb(PyObject* self, PyObject* args, PyObject* kwargs) {
-    static const char* format = "O|iOOiii:loadb";
-    static char* keywords[] = {"chars", "no_bytes", "object_hook", "object_pairs_hook", "intern_object_keys", "islittle", "uint8_bytes", NULL};
+    static const char* format = "O|iOOiiii:loadb";
+    static char* keywords[] = {"chars", "no_bytes", "object_hook", "object_pairs_hook", "intern_object_keys", "islittle", "uint8_bytes",
+                               "allroots", NULL
+                              };
+    int allroots = 0;
 
     _bjdata_decoder_buffer_t* buffer = NULL;
     _bjdata_decoder_prefs_t prefs = _bjdata_decoder_prefs_defaults;
@@ -230,7 +292,7 @@ _bjdata_loadb(PyObject* self, PyObject* args, PyObject* kwargs) {
     UNUSED(self);
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, format, keywords, &chars, &prefs.no_bytes, &prefs.object_hook,
-                                     &prefs.object_pairs_hook, &prefs.intern_object_keys, &prefs.islittle, &prefs.uint8_bytes)) {
+                                     &prefs.object_pairs_hook, &prefs.intern_object_keys, &prefs.islittle, &prefs.uint8_bytes, &allroots)) {
         goto bail;
     }
 
@@ -246,7 +308,7 @@ _bjdata_loadb(PyObject* self, PyObject* args, PyObject* kwargs) {
 
     BAIL_ON_NULL(buffer = _bjdata_decoder_buffer_create(&prefs, chars, NULL));
 
-    BAIL_ON_NULL(obj = _bjdata_decode_value(buffer, NULL));
+    BAIL_ON_NULL(obj = allroots ? _bjdata_decode_roots(buffer) : _bjdata_decode_value(buffer, NULL));
     BAIL_ON_NONZERO(_bjdata_decoder_buffer_free(&buffer));
     return obj;
 
