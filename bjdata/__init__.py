@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     EXTENSION_ENABLED = False
 
 from .encoder import EncoderException
-from .decoder import DecoderException
+from .decoder import DecoderException, Extension
 
 __version__ = "0.6.6"
 
@@ -47,6 +47,7 @@ __all__ = (
     "dump",
     "dumpb",
     "EncoderException",
+    "Extension",
     "load",
     "loadb",
     "DecoderException",

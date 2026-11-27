@@ -104,6 +104,7 @@
 #define IO_SEEK_CUR 1
 
 static PyObject* DecoderException = NULL;
+static PyObject* ExtensionClass = NULL;
 static PyTypeObject* PyDec_Type = NULL;
 #define PyDec_Check(v) PyObject_TypeCheck(v, PyDec_Type)
 
@@ -653,6 +654,29 @@ static PyObject* _decode_float16(_bjdata_decoder_buffer_t* buffer) {
     return PyFloat_FromDouble((h & 0x8000) ? -v : v);
 
 bail:
+    return NULL;
+}
+
+// [E][type-id][byte-length][payload]: an Extension(type, data)
+static PyObject* _decode_extension(_bjdata_decoder_buffer_t* buffer) {
+    long long typeid, length;
+    PyObject* data = NULL;
+    PyObject* ext = NULL;
+    DECODE_LENGTH_OR_BAIL(typeid);
+    DECODE_LENGTH_OR_BAIL(length);
+
+    if (!_count_fits(buffer, length, 1)) {
+        RAISE_DECODER_EXCEPTION("Extension length exceeds the remaining input");
+    }
+
+    BAIL_ON_NULL(data = PyBytes_FromStringAndSize(NULL, length));
+    READ_INTO_OR_BAIL(length, PyBytes_AS_STRING(data), "extension payload");
+    BAIL_ON_NULL(ext = PyObject_CallFunction(ExtensionClass, "LO", typeid, data));
+    Py_DECREF(data);
+    return ext;
+
+bail:
+    Py_XDECREF(data);
     return NULL;
 }
 
@@ -2509,6 +2533,9 @@ PyObject* _bjdata_decode_value(_bjdata_decoder_buffer_t* buffer, char* given_mar
         case TYPE_UINT16:
             RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_uint16_32(buffer, 2), "uint16");
 
+        case TYPE_EXTENSION:
+            RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_extension(buffer), "extension");
+
         case TYPE_UINT32:
             RETURN_OR_RAISE_DECODER_EXCEPTION(_decode_uint16_32(buffer, 4), "uint32");
 
@@ -2555,6 +2582,7 @@ int _bjdata_decoder_init(void) {
     // allow decoder to access DecoderException & Decimal class
     BAIL_ON_NULL(tmp_module = PyImport_ImportModule("bjdata.decoder"));
     BAIL_ON_NULL(DecoderException = PyObject_GetAttrString(tmp_module, "DecoderException"));
+    BAIL_ON_NULL(ExtensionClass = PyObject_GetAttrString(tmp_module, "Extension"));
     Py_CLEAR(tmp_module);
 
     BAIL_ON_NULL(tmp_module = PyImport_ImportModule("decimal"));
@@ -2572,6 +2600,7 @@ int _bjdata_decoder_init(void) {
 
 bail:
     Py_CLEAR(DecoderException);
+    Py_CLEAR(ExtensionClass);
     Py_CLEAR(PyDec_Type);
     Py_XDECREF(tmp_obj);
     Py_XDECREF(tmp_module);

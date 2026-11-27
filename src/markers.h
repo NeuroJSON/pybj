@@ -41,6 +41,7 @@ extern "C" {
 #define TYPE_HIGH_PREC 'H'
 #define TYPE_CHAR 'C'
 #define TYPE_STRING 'S'
+#define TYPE_EXTENSION 'E'
 // Container delimiters
 #define OBJECT_START '{'
 #define OBJECT_END '}'

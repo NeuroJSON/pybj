@@ -43,6 +43,7 @@ static char bytes_array_prefix[] = {ARRAY_START, CONTAINER_TYPE, TYPE_BYTE, CONT
 #define BUFFER_FP_SIZE 256
 
 static PyObject* EncoderException = NULL;
+static PyObject* ExtensionClass = NULL;
 static PyTypeObject* PyDec_Type = NULL;
 #define PyDec_Check(v) PyObject_TypeCheck(v, PyDec_Type)
 
@@ -1951,6 +1952,34 @@ int _bjdata_encode_value(PyObject* obj, _bjdata_encoder_buffer_t* buffer) {
         WRITE_CHAR_OR_BAIL(TYPE_BOOL_FALSE);
     } else if (PyUnicode_Check(obj)) {
         BAIL_ON_NONZERO(_encode_PyUnicode(obj, buffer));
+    } else if (ExtensionClass && PyObject_TypeCheck(obj, (PyTypeObject*)ExtensionClass)) {
+        // [E][type-id][byte-length][payload] (an Extension is a tuple: before sequences)
+        PyObject* tid = PyTuple_GET_ITEM(obj, 0);
+        PyObject* data = PyTuple_GET_ITEM(obj, 1);
+        Py_buffer view;
+        long long id = PyLong_AsLongLong(tid);
+
+        if (id < 0 || PyErr_Occurred()) {
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(EncoderException, "Extension type id must be a non-negative integer");
+            }
+
+            goto bail;
+        }
+
+        BAIL_ON_NONZERO(PyObject_GetBuffer(data, &view, PyBUF_SIMPLE));
+        WRITE_CHAR_OR_BAIL(TYPE_EXTENSION);
+
+        if (_encode_longlong(id, buffer) || _encode_longlong(view.len, buffer)) {
+            PyBuffer_Release(&view);
+            goto bail;
+        }
+
+        if (view.len > 0) {
+            WRITE_OR_BAIL(view.buf, view.len);
+        }
+
+        PyBuffer_Release(&view);
 #if PY_MAJOR_VERSION < 3
     } else if (PyInt_Check(obj) && Py_TYPE(obj) != NULL && strstr(Py_TYPE(obj)->tp_name, "numpy") == NULL) {
         BAIL_ON_NONZERO(_encode_PyInt(obj, buffer));
@@ -2011,6 +2040,9 @@ int _bjdata_encoder_init(void) {
     // allow encoder to access EncoderException & Decimal class
     BAIL_ON_NULL(tmp_module = PyImport_ImportModule("bjdata.encoder"));
     BAIL_ON_NULL(EncoderException = PyObject_GetAttrString(tmp_module, "EncoderException"));
+    Py_CLEAR(tmp_module);
+    BAIL_ON_NULL(tmp_module = PyImport_ImportModule("bjdata.decoder"));
+    BAIL_ON_NULL(ExtensionClass = PyObject_GetAttrString(tmp_module, "Extension"));
     Py_CLEAR(tmp_module);
 
     BAIL_ON_NULL(tmp_module = PyImport_ImportModule("decimal"));

@@ -37,6 +37,7 @@ TYPE_FLOAT64 = b"D"
 TYPE_HIGH_PREC = b"H"
 TYPE_CHAR = b"C"
 TYPE_STRING = b"S"
+TYPE_EXTENSION = b"E"
 
 # Container delimiters
 OBJECT_START = b"{"

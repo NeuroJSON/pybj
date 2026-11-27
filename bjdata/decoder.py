@@ -20,6 +20,7 @@ from io import BytesIO
 from struct import Struct, pack, error as StructError
 from decimal import Decimal, DecimalException
 from functools import reduce
+from collections import namedtuple
 
 from .compat import raise_from, intern_unicode
 from .markers import (
@@ -43,6 +44,7 @@ from .markers import (
     TYPE_UINT64,
     TYPE_FLOAT16,
     TYPE_STRING,
+    TYPE_EXTENSION,
     OBJECT_START,
     OBJECT_END,
     ARRAY_START,
@@ -183,6 +185,13 @@ __NUMPY_DTYPE_MAP = {
     TYPE_BOOL_TRUE: "?",
     TYPE_BOOL_FALSE: "?",
 }
+
+
+class Extension(namedtuple("Extension", ["type", "data"])):
+    """A BJData extension value, [E][type-id][byte-length][payload]: type is the integer type id
+    (0-255 reserved by the specification), data the payload bytes. Encoded back as written."""
+
+    __slots__ = ()
 
 
 class DecoderException(ValueError):
@@ -369,6 +378,18 @@ __METHOD_MAP = {
     TYPE_CHAR: __decode_char,
     TYPE_STRING: __decode_string,
 }
+
+
+def __decode_extension(fp_read, marker, le=1):
+    typeid = __decode_int_non_negative(fp_read, fp_read(1), le)
+    length = __decode_int_non_negative(fp_read, fp_read(1), le)
+    data = fp_read(length)
+    if len(data) < length:
+        raise DecoderException("Extension payload too short")
+    return Extension(typeid, data)
+
+
+__METHOD_MAP[TYPE_EXTENSION] = __decode_extension
 
 
 def __remaining(fp_read):

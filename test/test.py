@@ -33,6 +33,7 @@ from bjdata import (
     load as bjdload,
     loadb as bjdloadb,
     EncoderException,
+    Extension,
     DecoderException,
     EXTENSION_ENABLED,
 )
@@ -2978,6 +2979,11 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
             got = self.bjdloadb(b"[$l#" + dims + payload)
             self.assertEqual(got.shape, (2, 3))
             self.assertEqual(got.tolist(), [[0, 2, 4], [1, 3, 5]])
+
+    def test_spec_extension(self):
+        ext = Extension(10, b"\x01" * 16)
+        self.assertEqual(self.bjdloadb(b"[EU\x01U\x03abc]"), [Extension(1, b"abc")])
+        self.assertEqual(self.bjdloadb(self.bjddumpb({"u": ext, "l": [ext, 1]})), {"u": ext, "l": [ext, 1]})
 
     def test_spec_all_roots(self):
         raw = b"[U\x01]NN{U\x01aU\x02}C\x41"

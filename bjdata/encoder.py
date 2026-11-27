@@ -49,6 +49,7 @@ from .markers import (
     TYPE_HIGH_PREC,
     TYPE_CHAR,
     TYPE_STRING,
+    TYPE_EXTENSION,
     OBJECT_START,
     OBJECT_END,
     ARRAY_START,
@@ -114,6 +115,9 @@ __BYTES_ARRAY_PREFIX = ARRAY_START + CONTAINER_TYPE + TYPE_BYTE + CONTAINER_COUN
 __BYTES_ARRAY_PREFIX_DRAFT2 = (
     ARRAY_START + CONTAINER_TYPE + TYPE_UINT8 + CONTAINER_COUNT
 )
+
+
+from .decoder import Extension  # noqa: E402  (shared with the decoder)
 
 
 class EncoderException(TypeError):
@@ -667,6 +671,13 @@ def __encode_value(
 
     if isinstance(item, UNICODE_TYPE):
         __encode_string(fp_write, item, le)
+
+    elif isinstance(item, Extension):
+        # [E][type-id][byte-length][payload]
+        fp_write(TYPE_EXTENSION)
+        __encode_int(fp_write, int(item.type), le)
+        __encode_int(fp_write, len(item.data), le)
+        fp_write(bytes(item.data))
 
     elif item is None:
         fp_write(TYPE_NULL)
