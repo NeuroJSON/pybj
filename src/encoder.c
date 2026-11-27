@@ -1378,6 +1378,46 @@ static int _encode_NDarray(PyObject* obj, _bjdata_encoder_buffer_t* buffer) {
     }
 
     /* Regular (non-structured) array encoding */
+    /* BJData has no complex numbers: their real and imaginary parts would be written under a
+       count of the elements alone, which no reader can parse (JData annotates complex arrays) */
+    if (PyArray_ISCOMPLEX(arr)) {
+        PyErr_SetString(EncoderException, "complex arrays have no BJData form; encode them as JData annotations "
+                        "first (e.g. jdata.encode)");
+        Py_DECREF(arr);
+        return 1;
+    }
+
+    /* the payload is written as stored: make it C-ordered, contiguous and in the output's byte
+       order (Fortran-ordered arrays, strided views and other-endian arrays were written as their
+       raw memory, under a header that describes the row-major array) */
+    if (PyArray_ISNUMBER(arr) || PyArray_ISBOOL(arr) || PyArray_TYPE(arr) == NPY_UNICODE) {
+        PyArray_Descr* want = PyArray_DescrNewByteorder(PyArray_DESCR(arr), buffer->prefs.islittle ? NPY_LITTLE : NPY_BIG);
+        PyArrayObject* tidy;
+
+        if (want == NULL) {
+            Py_DECREF(arr);
+            return 1;
+        }
+
+        tidy = (PyArrayObject*)PyArray_FromArray(arr, want, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);   /* steals want */
+        Py_DECREF(arr);
+
+        if (tidy == NULL) {
+            return 1;
+        }
+
+        arr = tidy;
+    } else if (!PyArray_IS_C_CONTIGUOUS(arr)) {
+        PyArrayObject* tidy = (PyArrayObject*)PyArray_NewCopy(arr, NPY_CORDER);
+        Py_DECREF(arr);
+
+        if (tidy == NULL) {
+            return 1;
+        }
+
+        arr = tidy;
+    }
+
     int ndim = PyArray_NDIM(arr);
     npy_intp bytes = PyArray_ITEMSIZE(arr);
 

@@ -3001,6 +3001,15 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
                 self.bjdloadb(raw)
         self.assertEqual(self.bjdloadb(b"[$Z#U\x05"), [None] * 5)
 
+    def test_spec_arrays_written_row_major_little_endian(self):
+        a = np.arange(6, dtype=np.int32).reshape(2, 3)
+        want = self.bjddumpb(a)
+        wide = np.zeros((2, 6), dtype=np.int32)
+        wide[:, ::2] = a
+        for v in (np.asfortranarray(a), wide[:, ::2], a.astype(">i4")):
+            self.assertEqual(self.bjddumpb(v), want)
+            self.assertTrue(np.array_equal(self.bjdloadb(self.bjddumpb(v)), a))
+
     def test_spec_nested_soa_columns_in_schema_order(self):
         # column-major SoA: every leaf placeholder of the schema takes count values in turn, in
         # schema order (a nested object's fields and an array field's elements each a column)
@@ -3042,6 +3051,10 @@ class TestEncodeDecodePlain(TestCase):  # pylint: disable=too-many-public-method
         for f in (b"[[UU][UUU]]", b"[UD]"):
             with self.assertRaises(DecoderException):
                 self.bjdloadb(b"{${U\x01m" + f + b"}#U\x01" + b"\x00" * 16)
+
+    def test_spec_complex_refused(self):
+        with self.assertRaises(EncoderException):
+            self.bjddumpb(np.array([1 + 2j]))
 
 @skipUnless(EXTENSION_ENABLED, "Extension not enabled")
 class TestEncodeDecodePlainExt(TestEncodeDecodePlain):

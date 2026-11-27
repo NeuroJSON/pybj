@@ -89,7 +89,7 @@ __DTYPE_TO_MARKER = {
     "f2": TYPE_FLOAT16,
     "f4": TYPE_FLOAT32,
     "f8": TYPE_FLOAT64,
-    "b1": TYPE_INT8,
+    "b1": TYPE_UINT8,
     "S1": TYPE_CHAR,
 }
 
@@ -882,10 +882,20 @@ def __encode_numpy(fp_write, item, uint8_bytes, islittle, default):
     except ImportError:
         raise Exception("bjdata", "you must install 'numpy' to encode this data")
 
-    # TODO: need to detect big-endian data and swap bytes
+    if np.iscomplexobj(item):
+        # BJData has no complex numbers; JData annotates them
+        raise EncoderException(
+            "complex arrays have no BJData form; encode them as JData annotations "
+            "first (e.g. jdata.encode)"
+        )
+
+    # numbers in the output's byte order (BJData: little-endian)
+    order = "<" if islittle else ">"
     if np.isscalar(item):
+        if item.dtype.kind in "biuf":
+            item = np.asarray(item, dtype=item.dtype.newbyteorder(order))
         fp_write(__map_dtype(item.dtype.str))
-        fp_write(item.data)
+        fp_write(item.tobytes())
         return
 
     if not (type(item).__name__ == "ndarray" or type(item).__name__ == "chararray"):
@@ -903,10 +913,12 @@ def __encode_numpy(fp_write, item, uint8_bytes, islittle, default):
         fp_write(item.data)
         return
 
-    if np.isfortran(item):
-        item = np.array(
-            item, order="C"
-        )  # currently, BJData ND-array syntax only support row-major
+    # the payload is written as stored: row-major, contiguous and in the output's byte order
+    # (Fortran-ordered arrays, strided views and other-endian arrays included)
+    if item.dtype.kind in "biufU":
+        item = np.ascontiguousarray(item, dtype=item.dtype.newbyteorder(order))
+    else:
+        item = np.ascontiguousarray(item)
 
     fp_write(
         ARRAY_START + CONTAINER_TYPE + __map_dtype(item.dtype.str) + CONTAINER_COUNT
@@ -916,7 +928,7 @@ def __encode_numpy(fp_write, item, uint8_bytes, islittle, default):
         __encode_int(fp_write, value, islittle)
     fp_write(ARRAY_END)
 
-    fp_write(item.data)
+    fp_write(item.tobytes())
 
 
 def dump(
