@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover
 from .encoder import EncoderException
 from .decoder import DecoderException, Extension
 
-__version__ = "0.6.7"
+__version__ = "0.6.8"
 
 __all__ = (
     "EXTENSION_ENABLED",
