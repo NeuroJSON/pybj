@@ -146,7 +146,7 @@ __DTYPE_MAP = {
     TYPE_UINT32: "I",
     TYPE_INT64: "q",
     TYPE_UINT64: "Q",
-    TYPE_FLOAT16: "h",
+    TYPE_FLOAT16: "e",
     TYPE_FLOAT32: "f",
     TYPE_FLOAT64: "d",
     TYPE_CHAR: "c",
