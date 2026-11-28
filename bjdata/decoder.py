@@ -600,18 +600,16 @@ def __decode_soa_field_value(field, raw, record_index, le):
         enc = field["encoding"]
         if enc == "fixed":
             return raw.rstrip(b"\x00").decode("utf-8")
-        elif enc == "dict":
-            idx = buffer2numpy(
-                raw, dtype=npdtype(__NUMPY_DTYPE_MAP[field["index_marker"]])
-            )[0].item()
-            return field["dict"][idx]
-        elif enc == "offset":
-            idx = buffer2numpy(
-                raw, dtype=npdtype(__NUMPY_DTYPE_MAP[field["index_marker"]])
-            )[0].item()
+        elif enc in ("dict", "offset"):
+            # (an index is in the input's byte order, as the offset table is)
+            index_dtype = npdtype(__NUMPY_DTYPE_MAP[field["index_marker"]])
+            index_dtype = index_dtype.newbyteorder("<" if le else ">")
+            idx = buffer2numpy(raw, dtype=index_dtype)[0].item()
+            if enc == "dict":
+                return field["dict"][idx]
             return field["string_buffer"][
                 field["offsets"][idx] : field["offsets"][idx + 1]
-            ]
+            ].decode("utf-8")
     return None
 
 
@@ -708,7 +706,8 @@ def __read_offset_tables(fp_read, schema, count, le):
                     __METHOD_MAP[f["index_marker"]](fp_read, f["index_marker"], le)
                 )
             buf_len = f["offsets"][-1] if f["offsets"] else 0
-            f["string_buffer"] = fp_read(buf_len).decode("utf-8") if buf_len else ""
+            # bytes: the offsets count bytes (of UTF-8), not characters
+            f["string_buffer"] = fp_read(buf_len) if buf_len else b""
         elif f.get("type") == "nested":
             __read_offset_tables(fp_read, f["schema"], count, le)
 
