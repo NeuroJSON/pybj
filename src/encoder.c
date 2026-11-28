@@ -1441,7 +1441,7 @@ static int _encode_NDarray(PyObject* obj, _bjdata_encoder_buffer_t* buffer) {
         WRITE_CHAR_OR_BAIL((char)marker);
 
         if (marker == TYPE_STRING) {
-            _encode_longlong(bytes, buffer);
+            BAIL_ON_NONZERO(_encode_longlong(bytes, buffer));
         }
 
         WRITE_OR_BAIL(PyArray_BYTES(arr), bytes);
@@ -1466,11 +1466,11 @@ static int _encode_NDarray(PyObject* obj, _bjdata_encoder_buffer_t* buffer) {
     WRITE_CHAR_OR_BAIL(ARRAY_START);
 
     for (int i = 0 ; i < ndim; i++) {
-        _encode_longlong(dims[i], buffer);
+        BAIL_ON_NONZERO(_encode_longlong(dims[i], buffer));
     }
 
     if (type == NPY_UNICODE) {
-        _encode_longlong(4, buffer);
+        BAIL_ON_NONZERO(_encode_longlong(4, buffer));
     }
 
     WRITE_CHAR_OR_BAIL(ARRAY_END);
@@ -1942,7 +1942,7 @@ static int _encode_PyMapping(PyObject* obj, _bjdata_encoder_buffer_t* buffer) {
 
     if (buffer->prefs.container_count) {
         WRITE_CHAR_OR_BAIL(CONTAINER_COUNT);
-        _encode_longlong(PyList_GET_SIZE(items), buffer);
+        BAIL_ON_NONZERO(_encode_longlong(PyList_GET_SIZE(items), buffer));
     }
 
     BAIL_ON_NULL(iter = PyObject_GetIter(items));
