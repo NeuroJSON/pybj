@@ -423,7 +423,7 @@ static PyObject* _decode_uint16_32(_bjdata_decoder_buffer_t* buffer, Py_ssize_t 
         }
     } else {
         for (i = size; i > 0; i--) {
-            value = (value << 8) | *raw++;
+            value = (long long)(((unsigned long long)value << 8) | *raw++);
         }
     }
 
@@ -452,7 +452,7 @@ static PyObject* _decode_int16_32(_bjdata_decoder_buffer_t* buffer, Py_ssize_t s
         }
     } else {
         for (i = size; i > 0; i--) {
-            value = (value << 8) | *raw++;
+            value = (long long)(((unsigned long long)value << 8) | *raw++);
         }
     }
 
@@ -487,7 +487,7 @@ static PyObject* _decode_uint64(_bjdata_decoder_buffer_t* buffer) {
         }
     } else {
         for (i = size; i > 0; i--) {
-            value = (value << 8) | *raw++;
+            value = (long long)(((unsigned long long)value << 8) | *raw++);
         }
     }
 
@@ -517,7 +517,7 @@ static PyObject* _decode_int64(_bjdata_decoder_buffer_t* buffer) {
         }
     } else {
         for (i = size; i > 0; i--) {
-            value = (value << 8) | *raw++;
+            value = (long long)(((unsigned long long)value << 8) | *raw++);
         }
     }
 
@@ -1751,13 +1751,13 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
             while (actual_len > 0 && raw[actual_len - 1] == '\0') actual_len--; \
             PyObject* s = PyUnicode_FromStringAndSize(raw, actual_len); \
             if (!s) goto bail; \
-            *(PyObject**)ptr = s; \
+            memcpy(ptr, &s, sizeof(s)); \
         } else if (f->str_encoding == SOA_STRING_DICT) { \
             Py_ssize_t idx = _soa_read_index(buffer, f->str_index_size); \
             if (idx < 0 || idx >= f->str_dict_count) RAISE_DECODER_EXCEPTION("SOA dict index out of range"); \
             PyObject* s = PyList_GET_ITEM(f->str_dict, idx); \
             Py_INCREF(s); \
-            *(PyObject**)ptr = s; \
+            memcpy(ptr, &s, sizeof(s)); \
         } else if (f->str_encoding == SOA_STRING_OFFSET) { \
             /* (the string is set from the offset table below; until then the slot stays NULL) */ \
             if (_soa_read_index(buffer, f->str_index_size) < 0) RAISE_DECODER_EXCEPTION("Failed to read SOA offset index"); \
@@ -1844,7 +1844,7 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
                 PyObject* s = PyUnicode_FromStringAndSize(
                                   string_buffers[i] ? string_buffers[i] + start : "", end - start);
                 BAIL_ON_NULL(s);
-                *(PyObject**)ptr = s;
+                memcpy(ptr, &s, sizeof(s));
             }
         }
     }
