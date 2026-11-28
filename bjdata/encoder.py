@@ -666,8 +666,11 @@ def __encode_value(
 
     elif isinstance(item, Extension):
         # [E][type-id][byte-length][payload]
+        typeid = int(item.type)
+        if typeid < 0:
+            raise EncoderException("Extension type id must be a non-negative integer")
         fp_write(TYPE_EXTENSION)
-        __encode_int(fp_write, int(item.type), le)
+        __encode_int(fp_write, typeid, le)
         __encode_int(fp_write, len(item.data), le)
         fp_write(bytes(item.data))
 
