@@ -788,28 +788,6 @@ def __decode_soa_to_dicts(payload, schema, count, record_bytes, is_row_major, le
     return records
 
 
-def __get_max_string_len(records, field_name):
-    """Get maximum string length for a field across all records."""
-    max_len = 1
-    for r in records:
-        val = r.get(field_name, "")
-        if isinstance(val, str):
-            max_len = max(max_len, len(val))
-        elif isinstance(val, dict):
-            for k in val:
-                nested_max = __get_max_string_len_nested(val, k)
-                max_len = max(max_len, nested_max)
-    return max_len
-
-
-def __get_max_string_len_nested(record, field_name):
-    """Get maximum string length for nested field."""
-    val = record.get(field_name, "")
-    if isinstance(val, str):
-        return len(val)
-    return 1
-
-
 # --- NEW FUNCTION ---
 def __schema_to_dtype_with_strings(schema, records):
     """Build numpy dtype from SOA schema, using actual string lengths from data."""

@@ -361,73 +361,6 @@ def __encode_soa_schema_field(fp_write, field_name, field_info, le):
             )
 
 
-def __write_soa_field_value(fp_write, field, index, le):
-    """Write a single field value in SOA payload."""
-    ftype, values = field["type"], field["values"]
-
-    if ftype == "numeric":
-        if hasattr(values, "tobytes"):
-            fp_write(values[index].tobytes())
-        else:
-            __write_numeric_value(fp_write, field["marker"], values[index], le)
-    elif ftype == "bool":
-        fp_write(TYPE_BOOL_TRUE if values[index] else TYPE_BOOL_FALSE)
-    elif ftype == "null":
-        pass
-    elif ftype == "array":
-        if field.get("bool"):
-            fp_write(b"".join(TYPE_BOOL_TRUE if v else TYPE_BOOL_FALSE for v in values[index].ravel()))
-        else:
-            fp_write(values[index].tobytes())
-    elif ftype == "nested":
-        for f in field["schema"]:
-            __write_soa_field_value(fp_write, f, index, le)
-    elif ftype == "string":
-        enc, val = field["encoding"], values[index]
-        if enc == "fixed":
-            encoded = val.encode("utf-8")
-            fp_write((encoded + b"\x00" * field["length"])[: field["length"]])
-        elif enc == "dict":
-            __write_index(fp_write, field["index_marker"], field["dict"].index(val), le)
-        elif enc == "offset":
-            __write_index(fp_write, field["index_marker"], index, le)
-
-
-def __write_numeric_value(fp_write, marker, val, le):
-    """Write a numeric value based on marker type."""
-    val = val if val is not None else 0
-    if marker == TYPE_INT8:
-        fp_write(pack("<b" if le else ">b", val))
-    elif marker == TYPE_UINT8:
-        fp_write(pack("<B" if le else ">B", val))
-    elif marker == TYPE_INT16:
-        fp_write(__PACK_INT16[le](val))
-    elif marker == TYPE_UINT16:
-        fp_write(__PACK_UINT16[le](val))
-    elif marker == TYPE_INT32:
-        fp_write(__PACK_INT32[le](val))
-    elif marker == TYPE_UINT32:
-        fp_write(__PACK_UINT32[le](val))
-    elif marker == TYPE_INT64:
-        fp_write(__PACK_INT64[le](val))
-    elif marker == TYPE_UINT64:
-        fp_write(__PACK_UINT64[le](val))
-    elif marker == TYPE_FLOAT32:
-        fp_write(__PACK_FLOAT32[le](val))
-    elif marker == TYPE_FLOAT64:
-        fp_write(__PACK_FLOAT64[le](val))
-
-
-def __write_index(fp_write, marker, idx, le):
-    """Write an index value for dict/offset string encoding."""
-    if marker == TYPE_UINT8:
-        fp_write(pack("<B" if le else ">B", idx))
-    elif marker == TYPE_UINT16:
-        fp_write(__PACK_UINT16[le](idx))
-    else:
-        fp_write(__PACK_UINT32[le](idx))
-
-
 def __build_field_schema(field_dtype, values, count, soa_threshold=None):
     """Build schema for a single field (handles nested/array/string/numeric)."""
     if field_dtype.names is not None:
@@ -483,17 +416,6 @@ def __build_field_schema(field_dtype, values, count, soa_threshold=None):
         "marker": __get_numpy_dtype_marker(dstr),
         "values": values,
     }
-
-
-def __collect_offset_fields(schema):
-    """Recursively collect offset-based string fields."""
-    result = []
-    for f in schema:
-        if f.get("encoding") == "offset":
-            result.append(f)
-        if f.get("type") == "nested":
-            result.extend(__collect_offset_fields(f["schema"]))
-    return result
 
 
 def __soa_array_schema(marker, shape):
