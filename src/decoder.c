@@ -2133,7 +2133,7 @@ static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer) {
                 arraydim[i] = params.colmajor ? dims[ndims - 1 - i] : dims[i];
             }
 
-            BAIL_ON_NULL(jdarray = (PyArrayObject*)PyArray_SimpleNew(ndims, arraydim, pytype));
+            BAIL_ON_NULL(jdarray = (PyArrayObject*)PyArray_New(&PyArray_Type, ndims, arraydim, pytype, NULL, NULL, bytelen, 0, NULL));   // bytelen: the item size of a char (S1) array
             READ_INTO_OR_BAIL(bytelen * params.count, (char*)PyArray_DATA(jdarray), "ND array");
             free(arraydim);
 
@@ -2171,7 +2171,7 @@ static PyObject* _decode_array(_bjdata_decoder_buffer_t* buffer) {
             npy_intp arraydim = params.count;
             PyArrayObject* jdarray = NULL;
 
-            BAIL_ON_NULL(jdarray = (PyArrayObject*)PyArray_SimpleNew(1, &arraydim, pytype));
+            BAIL_ON_NULL(jdarray = (PyArrayObject*)PyArray_New(&PyArray_Type, 1, &arraydim, pytype, NULL, NULL, bytelen, 0, NULL));
             READ_INTO_OR_BAIL(bytelen * params.count, (char*)PyArray_DATA(jdarray), "1D packed array");
             free(dims);
             return PyArray_Return(jdarray);
