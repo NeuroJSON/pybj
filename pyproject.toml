@@ -1,3 +1,11 @@
 [build-system]
-requires = ["setuptools>=40", "wheel", "oldest-supported-numpy"]
+# numpy 2 headers for Python 3.9+: such an extension loads under numpy 1.x and 2.x alike (one
+# built against numpy 1.x fails to import under numpy 2, and bjdata falls back to pure Python);
+# numpy 2 does not support 3.7/3.8, where numpy 1.x is all there is
+requires = [
+    "setuptools>=40",
+    "wheel",
+    "numpy>=2.0; python_version>='3.9'",
+    "oldest-supported-numpy; python_version<'3.9'",
+]
 build-backend = "setuptools.build_meta"

@@ -20,7 +20,6 @@ import os
 import warnings
 from glob import glob
 from platform import python_implementation
-from site import getusersitepackages
 from numpy import get_include as numpy_get_include
 
 # Allow for environments without setuptools
@@ -42,10 +41,6 @@ def load_description(filename):
     script_dir = os.path.abspath(os.path.dirname(__file__))
     with open(os.path.join(script_dir, filename), "r") as infile:
         return infile.read()
-
-
-user_site = getusersitepackages()
-user_numpy_include = os.path.join(user_site, "numpy", "_core", "include")
 
 
 # Loosely based on https://github.com/mongodb/mongo-python-driver/blob/master/setup.py
@@ -104,7 +99,7 @@ setup(
             Extension(
                 "_bjdata",
                 sorted(glob("src/*.c")),
-                include_dirs=[user_numpy_include, numpy_get_include()],
+                include_dirs=[numpy_get_include()],  # the numpy the build runs with
                 extra_compile_args=COMPILE_ARGS,
                 # undef_macros=['NDEBUG']
             )

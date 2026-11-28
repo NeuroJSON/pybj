@@ -37,6 +37,13 @@ jobs:
       - name: Build, run test and coverage
         run: |
           ./coverage_test.sh
+      - name: Install the source package as users do (pip's isolated build), then load the C extension
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir sdist
+          cd "$RUNNER_TEMP"
+          pip install --force-reinstall --no-deps "$GITHUB_WORKSPACE"/sdist/bjdata-*.tar.gz
+          python -c "import numpy, _bjdata, bjdata; print('numpy', numpy.__version__, '- C extension:', _bjdata.__file__); assert bjdata.loadb(bjdata.dumpb(numpy.arange(3))).tolist() == [0, 1, 2]"
 
   deploy:
     runs-on: ubuntu-22.04
