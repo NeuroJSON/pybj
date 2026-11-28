@@ -291,7 +291,8 @@ def __analyze_string_field(values, soa_threshold=None):
 
 
 def __can_encode_as_soa(item):
-    """Check if numpy structured array or list of dicts can be encoded as SOA"""
+    """Check if a numpy structured array can be encoded as SOA (a list of dicts is
+    written as an array of objects, as the C extension does)"""
     try:
         import numpy as np
     except ImportError:
@@ -300,10 +301,6 @@ def __can_encode_as_soa(item):
         if item.dtype.names is None:
             return False
         return __check_soa_dtype(item.dtype)
-    if isinstance(item, (list, tuple)) and len(item) > 0:
-        if all(isinstance(x, dict) for x in item):
-            keys = set(item[0].keys())
-            return all(set(x.keys()) == keys for x in item)
     return False
 
 
@@ -522,27 +519,22 @@ def __soa_leaves(schema):
 
 
 def __encode_soa(fp_write, item, soa_format, le, soa_threshold=None):
-    """Encode numpy structured array or list of dicts as SOA format."""
+    """Encode numpy structured array as SOA format."""
     import numpy as np
     from itertools import accumulate
 
     is_row_major = soa_format in ("row", "r")
 
-    if isinstance(item, np.ndarray):
-        count = item.size
-        dims = item.shape
-        flat = item.flatten()
-        schema = []
-        for n in item.dtype.names:
-            fs = __build_field_schema(
-                item.dtype.fields[n][0], flat[n], count, soa_threshold
-            )
-            fs["name"] = n
-            schema.append(fs)
-    else:
-        count = len(item)
-        dims = [count]
-        schema = __build_dict_schema(item, count, soa_threshold)
+    count = item.size
+    dims = item.shape
+    flat = item.flatten()
+    schema = []
+    for n in item.dtype.names:
+        fs = __build_field_schema(
+            item.dtype.fields[n][0], flat[n], count, soa_threshold
+        )
+        fs["name"] = n
+        schema.append(fs)
 
     fp_write(ARRAY_START if is_row_major else OBJECT_START)
     fp_write(CONTAINER_TYPE + OBJECT_START)
@@ -719,24 +711,20 @@ def __encode_value(
         )
 
     elif isinstance(item, Sequence):
-        # Check for SOA-encodable list of dicts
-        if soa_format and __can_encode_as_soa(item):
-            __encode_soa(
-                fp_write, item, soa_format, le, soa_threshold
-            )  # Added soa_threshold
-        else:
-            __encode_array(
-                fp_write,
-                item,
-                seen_containers,
-                container_count,
-                sort_keys,
-                no_float32,
-                uint8_bytes,
-                islittle,
-                default,
-                soa_format,
-            )
+        # a list of dicts too: an array of objects (only structured numpy arrays are
+        # SOA)
+        __encode_array(
+            fp_write,
+            item,
+            seen_containers,
+            container_count,
+            sort_keys,
+            no_float32,
+            uint8_bytes,
+            islittle,
+            default,
+            soa_format,
+        )
     elif default is not None:
         __encode_value(
             fp_write,
@@ -1026,9 +1014,9 @@ def dump(
         For other values Decimal is used.
 
     SOA Encoding:
-        When soa_format is set and the object is a numpy structured array
-        (record array) or list of dicts with consistent keys, it will be
-        encoded using the BJData Draft 4 SOA format.
+        A numpy structured array (record array) is encoded using the BJData
+        Draft 4 SOA format (column-major unless soa_format is 'row'). A list
+        of dicts is encoded as an array of objects.
 
         String fields are automatically encoded using the most efficient method:
         - fixed: for short strings with similar lengths
@@ -1039,10 +1027,6 @@ def dump(
             import numpy as np
             dt = np.dtype([('x', 'u1'), ('y', 'f4'), ('name', 'U32')])
             data = np.array([(65, 1.5, 'Alice'), (66, 2.5, 'Bob')], dtype=dt)
-            bjd = dumpb(data, soa_format='col')
-
-            # Or with list of dicts:
-            data = [{'id': 1, 'name': 'Alice'}, {'id': 2, 'name': 'Bob'}]
             bjd = dumpb(data, soa_format='col')
     """
     if not callable(fp.write):
