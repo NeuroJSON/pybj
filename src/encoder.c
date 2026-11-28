@@ -309,6 +309,11 @@ static int _get_soa_type_marker(int dtype_num) {
         return TYPE_BOOL_TRUE;
     }
 
+    /* BJData has no complex numbers (the unified lookup gives their parts' type) */
+    if (PyTypeNum_ISCOMPLEX(dtype_num)) {
+        return -1;
+    }
+
     /* For other types, use the unified lookup */
     int marker = _lookup_marker(dtype_num);
 
