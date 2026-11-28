@@ -979,6 +979,12 @@ static int _decode_nested_struct_schema(_bjdata_decoder_buffer_t* buffer, _soa_f
             if (_decode_soa_field_type(buffer, nf) < 0) {
                 goto bail;
             }
+
+            /* a nested object is read as raw bytes: its strings can only be of fixed length */
+            if (nf->str_encoding == SOA_STRING_DICT || nf->str_encoding == SOA_STRING_OFFSET) {
+                count++;    /* (freed at bail) */
+                RAISE_DECODER_EXCEPTION("Dictionary or offset strings in a nested SOA object are not supported");
+            }
         }
 
         count++;
@@ -1152,8 +1158,8 @@ static int _decode_soa_field_type(_bjdata_decoder_buffer_t* buffer, _soa_field_t
                 f->itemsize = f->str_index_size;
                 f->dtype_num = NPY_OBJECT;
 
-            } else if (_get_type_info(next, &bytelen) >= 0) {
-                /* Offset string: [$type] */
+            } else if (_is_int_marker(next) && _get_type_info(next, &bytelen) >= 0) {
+                /* Offset string: [$type] (an integer type) */
                 f->str_encoding = SOA_STRING_OFFSET;
                 f->str_index_size = bytelen;
                 f->itemsize = bytelen;
@@ -1751,7 +1757,8 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
             Py_INCREF(s); \
             *(PyObject**)ptr = s; \
         } else if (f->str_encoding == SOA_STRING_OFFSET) { \
-            *(Py_ssize_t*)ptr = _soa_read_index(buffer, f->str_index_size); \
+            /* (the string is set from the offset table below; until then the slot stays NULL) */ \
+            if (_soa_read_index(buffer, f->str_index_size) < 0) RAISE_DECODER_EXCEPTION("Failed to read SOA offset index"); \
         } else if (f->type_marker == TYPE_BOOL_TRUE || f->type_marker == TYPE_BOOL_FALSE) { \
             for (Py_ssize_t e = 0; e < f->num_elem; e++) { \
                 char b; READ_CHAR_OR_BAIL(b, "SOA bool"); \
@@ -1815,6 +1822,12 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
             }
 
             Py_ssize_t buf_len = offset_tables[i][count];
+
+            for (j = 0; j < count; j++) {
+                if (offset_tables[i][j] > offset_tables[i][j + 1]) {
+                    RAISE_DECODER_EXCEPTION("SOA string offsets out of order");
+                }
+            }
 
             if (buf_len > 0) {
                 const char* raw;
