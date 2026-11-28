@@ -1639,8 +1639,10 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
         npy_dims[i] = dims[i];
     }
 
-    BAIL_ON_NULL(array = (PyArrayObject*)PyArray_SimpleNewFromDescr((int)ndims, npy_dims, dtype));
+    /* the descriptor is stolen, even when the array can't be made (e.g. too many dimensions) */
+    array = (PyArrayObject*)PyArray_SimpleNewFromDescr((int)ndims, npy_dims, dtype);
     dtype = NULL;
+    BAIL_ON_NULL(array);
     itemsize = PyArray_ITEMSIZE(array);
 
     /* Get field offsets from actual array dtype */
