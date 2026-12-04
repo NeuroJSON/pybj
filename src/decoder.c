@@ -1196,6 +1196,10 @@ static int _decode_soa_field_type(_bjdata_decoder_buffer_t* buffer, _soa_field_t
         /* Simple scalar type */
         f->dtype_num = _get_type_info(marker, &bytelen);
         f->itemsize = bytelen;
+    } else if (marker == TYPE_NULL) {
+        /* a null field: no bytes in the payload, None in every record */
+        f->dtype_num = NPY_OBJECT;
+        f->itemsize = 0;
     } else {
         RAISE_DECODER_EXCEPTION("Unsupported field type in schema");
     }
@@ -1594,6 +1598,32 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
         READ_CHAR_OR_BAIL(marker, "SOA dims first marker");
         count = 1;
 
+        if (marker == CONTAINER_TYPE) {
+            /* the dimensions as a strongly typed array: [$<int>#<n><d1><d2>... */
+            char dtype_marker;
+            long long nd;
+            READ_CHAR_OR_BAIL(dtype_marker, "SOA dims type");
+            READ_CHAR_OR_BAIL(marker, "SOA dims count marker");
+
+            if (marker != CONTAINER_COUNT || !_is_int_marker(dtype_marker)) {
+                RAISE_DECODER_EXCEPTION("Invalid SOA dimension array");
+            }
+
+            DECODE_LENGTH_OR_BAIL(nd);
+
+            if (nd < 1 || nd > 32) {
+                RAISE_DECODER_EXCEPTION("Invalid SOA dimension count");
+            }
+
+            for (long long k = 0; k < nd; k++) {
+                DECODE_LENGTH_OR_BAIL_MARKER(dim_val, dtype_marker);
+                dims[ndims++] = dim_val;
+                count *= dim_val;
+            }
+
+            marker = ARRAY_END;
+        }
+
         while (marker != ARRAY_END) {
             DECODE_LENGTH_OR_BAIL_MARKER(dim_val, marker);
             dims[ndims++] = dim_val;
@@ -1845,6 +1875,18 @@ static PyObject* _decode_soa_payload(_bjdata_decoder_buffer_t* buffer, _soa_sche
                                   string_buffers[i] ? string_buffers[i] + start : "", end - start);
                 BAIL_ON_NULL(s);
                 memcpy(ptr, &s, sizeof(s));
+            }
+        }
+    }
+
+    /* null fields: None in every record */
+    for (i = 0; i < schema->num_fields; i++) {
+        if (schema->fields[i].type_marker == TYPE_NULL && schema->fields[i].str_encoding < 0) {
+            for (j = 0; j < count; j++) {
+                char* ptr = (char*)PyArray_DATA(array) + j * itemsize + field_offsets[i];
+                PyObject* none = Py_None;
+                Py_INCREF(none);
+                memcpy(ptr, &none, sizeof(none));
             }
         }
     }
@@ -2278,7 +2320,7 @@ bail:
 
 /* An object member's value: a no-op may take the place of a key, never of the value after one
  * (spec, No-Op). fixed_type: the object's value type (its payload bytes carry no markers). */
-static PyObject* _decode_member_value(_bjdata_decoder_buffer_t* buffer, char* fixed_type) {
+static PyObject* _decode_member_value(_bjdata_decoder_buffer_t* buffer, char* fixed_type, PyObject* key) {
     char marker;
 
     if (NULL != fixed_type) {
@@ -2289,6 +2331,16 @@ static PyObject* _decode_member_value(_bjdata_decoder_buffer_t* buffer, char* fi
 
     if (TYPE_NOOP == marker) {
         RAISE_DECODER_EXCEPTION("A no-op between an object key and its value");
+    }
+
+    // a _ByteStream_ written as H by earlier JData drafts (now [$B): the bytes, not a number
+    if (TYPE_HIGH_PREC == marker && NULL != key && PyUnicode_Check(key) &&
+            0 == PyUnicode_CompareWithASCIIString(key, "_ByteStream_")) {
+        const char* raw;
+        long long length;
+        DECODE_LENGTH_OR_BAIL(length);
+        READ_OR_BAIL((Py_ssize_t)length, raw, "byte stream");
+        return PyBytes_FromStringAndSize(raw, (Py_ssize_t)length);
     }
 
     return _bjdata_decode_value(buffer, &marker);
@@ -2351,7 +2403,7 @@ static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer
                 }
 
                 DECODE_OBJECT_KEY_OR_RAISE("sized", intern);
-                BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
+                BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type, key));
                 BAIL_ON_NULL(item = PyTuple_Pack(2, key, value));
                 Py_CLEAR(key);
                 Py_CLEAR(value);
@@ -2375,7 +2427,7 @@ static PyObject* _decode_object_with_pairs_hook(_bjdata_decoder_buffer_t* buffer
             }
 
             DECODE_OBJECT_KEY_OR_RAISE("unsized", intern);
-            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
+            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type, key));
             BAIL_ON_NULL(item = PyTuple_Pack(2, key, value));
             Py_CLEAR(key);
             Py_CLEAR(value);
@@ -2447,7 +2499,7 @@ static PyObject* _decode_object(_bjdata_decoder_buffer_t* buffer) {
             }
 
             DECODE_OBJECT_KEY_OR_RAISE("sized/unsized", intern);
-            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type));
+            BAIL_ON_NULL(value = _decode_member_value(buffer, fixed_type, key));
             BAIL_ON_NONZERO(PyDict_SetItem(obj, key, value));
             Py_CLEAR(key);
             Py_CLEAR(value);

@@ -811,9 +811,27 @@ class TestMoreExtOnly(TestCase):
         with self.assertRaises(DecoderException):
             bjdloadb(raw)
 
-    def test_soa_null_field_refused(self):
-        with self.assertRaises(DecoderException):
-            bjdloadb(soa(key("z") + b"Z", b"U\x01", b""))
+    def test_soa_null_field(self):
+        # a null field takes no bytes: None in every record
+        out = bjdloadb(soa(key("a") + b"U" + key("z") + b"Z", b"U\x02", b"\x05\x06", row=True))
+        self.assertEqual(out["a"].tolist(), [5, 6])
+        self.assertEqual(out["z"].tolist(), [None, None])
+
+    def test_soa_typed_nd_count(self):
+        # the record count as a strongly typed dimension array: [$U#U<n><d1>...
+        for decode in (bjdloadb, bjdpureloadb):
+            out = decode(soa(key("a") + b"U", b"[$U#U\x02\x02\x02", b"\x01\x02\x03\x04", row=True))
+            self.assertEqual(out.shape, (2, 2))
+            self.assertEqual(out["a"].tolist(), [[1, 2], [3, 4]])
+
+    def test_bytestream_high_prec(self):
+        # JData: a _ByteStream_ written as H by earlier drafts (now [$B) reads as its bytes;
+        # elsewhere H stays a number, and its text must be one
+        raw = b"{" + key("_ByteStream_") + b"HU\x03\x00\x01\xff}"
+        for decode in (bjdloadb, bjdpureloadb):
+            self.assertEqual(decode(raw), {"_ByteStream_": b"\x00\x01\xff"})
+            with self.assertRaises(DecoderException):
+                decode(b"{" + key("x") + b"HU\x03\x00\x01\xff}")
 
     def test_soa_too_deep(self):
         schema = key("s") + b"[" * 17 + b"U" + b"]" * 17

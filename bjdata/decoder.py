@@ -227,6 +227,15 @@ def __decode_high_prec(fp_read, marker, le=1):
         raise_from(DecoderException("Failed to decode decimal"), ex)
 
 
+def __decode_high_prec_bytes(fp_read, marker, le=1):
+    """An H value's payload as bytes: a _ByteStream_ written by earlier JData drafts (now [$B)"""
+    length = __decode_int_non_negative(fp_read, fp_read(1), le)
+    raw = fp_read(length)
+    if len(raw) < length:
+        raise DecoderException("High prec. too short")
+    return bytes(raw)
+
+
 def __decode_int_non_negative(fp_read, marker, le=1):
     if marker not in __TYPES_INT:
         raise DecoderException("Integer marker expected")
@@ -643,6 +652,14 @@ def __decode_soa(fp_read, schema, is_row_major, intern_object_keys, le):
     if marker == ARRAY_START:
         dims = []
         m = fp_read(1)
+        if m == CONTAINER_TYPE:
+            # the dimensions as a strongly typed array: [$<int>#<n><d1><d2>...
+            dt = fp_read(1)
+            if fp_read(1) != CONTAINER_COUNT or dt not in __TYPES_INT:
+                raise DecoderException("Invalid SOA dimension array")
+            nd = __decode_int_non_negative(fp_read, fp_read(1), le)
+            dims = [__decode_int_non_negative(fp_read, dt, le) for _ in range(nd)]
+            m = ARRAY_END
         while m != ARRAY_END:
             dims.append(__METHOD_MAP[m](fp_read, m, le))
             m = fp_read(1)
@@ -984,7 +1001,10 @@ def __decode_object(
 
         # decode value
         try:
-            value = __METHOD_MAP[marker](fp_read, marker, islittle)
+            if marker == TYPE_HIGH_PREC and key == "_ByteStream_":
+                value = __decode_high_prec_bytes(fp_read, marker, islittle)
+            else:
+                value = __METHOD_MAP[marker](fp_read, marker, islittle)
         except KeyError:
             handled = False
         else:
